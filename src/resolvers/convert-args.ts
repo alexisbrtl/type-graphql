@@ -1,167 +1,195 @@
+import { GraphQLScalarType } from "graphql";
 import { type TypeValue } from "@/decorators/types";
-import { convertToType } from "@/helpers/types";
-import {
-  type ArgParamMetadata,
-  type ArgsParamMetadata,
-  type ClassMetadata,
-} from "@/metadata/definitions";
-import { getMetadataStorage } from "@/metadata/getMetadataStorage";
+import { convertToType, getUndefinedOwnKeys, isScalarOrSimpleTarget } from "@/helpers/types";
+import { type ClassMetadata } from "@/metadata/definitions";
 import { type ArgsDictionary, type ClassType } from "@/typings";
 
-interface TransformationTreeField {
+interface CompiledField {
   name: string;
-  target: TypeValue;
-  fields?: TransformationTree;
+  converter: ((value: any) => any) | undefined;
 }
 
-interface TransformationTree {
-  target: TypeValue;
-  getFields: () => TransformationTreeField[];
+function createCleanInstance(
+  Target: Function,
+  data: Record<string, any>,
+  undefinedKeys: string[] | null,
+): Record<string, any> {
+  const instance = new (Target as new () => Record<string, any>)();
+  if (undefinedKeys !== null) {
+    for (const key of undefinedKeys) {
+      if (instance[key] === undefined && data[key] === undefined) {
+        delete instance[key];
+      }
+    }
+  }
+  return instance;
 }
 
-const generatedTrees = new Map<TypeValue, TransformationTree | null>();
+function createObjectConverter(Target: Function, fields: CompiledField[]): (data: any) => any {
+  let undefinedKeys: string[] | null | undefined;
+  const fieldCount = fields.length;
 
-function getInputType(target: TypeValue): ClassMetadata | undefined {
-  return getMetadataStorage().inputTypes.find(t => t.target === target);
+  const convertOne = (data: any): any => {
+    if (data == null) {
+      return data;
+    }
+    if (Array.isArray(data)) {
+      const len = data.length;
+      const out = new Array(len);
+      for (let i = 0; i < len; i += 1) {
+        out[i] = convertOne(data[i]);
+      }
+      return out;
+    }
+
+    if (undefinedKeys === undefined) {
+      undefinedKeys = getUndefinedOwnKeys(Target);
+    }
+    const instance = createCleanInstance(Target, data, undefinedKeys);
+    for (let i = 0; i < fieldCount; i += 1) {
+      const field = fields[i];
+      const value = data[field.name];
+      // don't create property for nullable field
+      if (value !== undefined) {
+        if (value === null || field.converter === undefined) {
+          instance[field.name] = value;
+        } else {
+          instance[field.name] = field.converter(value);
+        }
+      }
+    }
+    return instance;
+  };
+
+  return convertOne;
 }
 
-function getArgsType(target: TypeValue): ClassMetadata | undefined {
-  return getMetadataStorage().argumentTypes.find(t => t.target === target);
-}
-
-function generateInstanceTransformationTree(target: TypeValue): TransformationTree | null {
-  if (generatedTrees.has(target)) {
-    return generatedTrees.get(target)!;
+export function compileValueConverter(
+  target: TypeValue,
+  inputTypesMap: Map<TypeValue, ClassMetadata>,
+  compiledConverters: Map<TypeValue, ((value: any) => any) | null>,
+): ((value: any) => any) | undefined {
+  const cached = compiledConverters.get(target);
+  if (cached !== undefined) {
+    return cached ?? undefined;
   }
 
-  const inputType = getInputType(target);
+  const inputType = inputTypesMap.get(target);
   if (!inputType) {
-    generatedTrees.set(target, null);
-    return null;
+    if (isScalarOrSimpleTarget(target) || target instanceof GraphQLScalarType) {
+      compiledConverters.set(target, null);
+      return undefined;
+    }
+    const fallbackConverter = (value: any): any => {
+      if (value == null) {
+        return value;
+      }
+      if (Array.isArray(value)) {
+        const len = value.length;
+        const out = new Array(len);
+        for (let i = 0; i < len; i += 1) {
+          out[i] = fallbackConverter(value[i]);
+        }
+        return out;
+      }
+      return convertToType(target, value);
+    };
+    compiledConverters.set(target, fallbackConverter);
+    return fallbackConverter;
   }
 
-  function generateTransformationTree(metadata: ClassMetadata): TransformationTree {
-    let inputFields = metadata.fields!;
-    let superClass = Object.getPrototypeOf(metadata.target);
-    while (superClass.prototype !== undefined) {
-      const superInputType = getInputType(superClass);
-      if (superInputType) {
-        // support overwriting fields of extended types
-        const existingFieldNames = new Set(inputFields.map(field => field.name));
-        const superFields = superInputType.fields!.filter(
-          field => !existingFieldNames.has(field.name),
-        );
+  let inputFields = inputType.fields!;
+  let superClass = Object.getPrototypeOf(inputType.target);
+  while (superClass && superClass.prototype !== undefined) {
+    const superInputType = inputTypesMap.get(superClass);
+    if (superInputType) {
+      // support overwriting fields of extended types
+      const existingFieldNames = new Set(inputFields.map(field => field.name));
+      const superFields = superInputType.fields!.filter(
+        field => !existingFieldNames.has(field.name),
+      );
+      if (superFields.length > 0) {
         inputFields = [...inputFields, ...superFields];
       }
-      superClass = Object.getPrototypeOf(superClass);
-    }
-
-    const transformationTree: TransformationTree = {
-      target: metadata.target,
-      getFields: () =>
-        inputFields.map<TransformationTreeField>(field => {
-          const fieldTarget = field.getType();
-          const fieldInputType = getInputType(fieldTarget);
-          return {
-            name: field.name,
-            target: fieldTarget,
-            fields:
-              fieldTarget === metadata.target
-                ? transformationTree
-                : fieldInputType && generateTransformationTree(fieldInputType),
-          };
-        }),
-    };
-
-    return transformationTree;
-  }
-
-  const generatedTransformationTree = generateTransformationTree(inputType);
-  generatedTrees.set(target, generatedTransformationTree);
-  return generatedTransformationTree;
-}
-
-function convertToInput(tree: TransformationTree, data: any): any {
-  if (data == null) {
-    // skip converting undefined and null
-    return data;
-  }
-  if (Array.isArray(data)) {
-    // recursively convert nested arrays
-    return data.map(it => convertToInput(tree, it));
-  }
-
-  const inputFields = tree.getFields().reduce<Record<string, any>>((fields, field) => {
-    const siblings = field.fields;
-    const value = data[field.name];
-    // don't create property for nullable field
-    if (value !== undefined) {
-      if (value === null || !siblings) {
-        // eslint-disable-next-line no-param-reassign
-        fields[field.name] = convertToType(field.target, value);
-      } else if (Array.isArray(value)) {
-        // eslint-disable-next-line no-param-reassign
-        fields[field.name] = value.map(itemValue => convertToInput(siblings, itemValue));
-      } else {
-        // eslint-disable-next-line no-param-reassign
-        fields[field.name] = convertToInput(siblings, value);
-      }
-    }
-    return fields;
-  }, {});
-
-  return convertToType(tree.target, inputFields);
-}
-
-function convertValueToInstance(target: TypeValue, value: any): any {
-  const transformationTree = generateInstanceTransformationTree(target);
-  return transformationTree
-    ? convertToInput(transformationTree, value)
-    : convertToType(target, value);
-}
-
-function convertValuesToInstances(target: TypeValue, value: any): any {
-  // skip converting undefined and null
-  if (value == null) {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    // call function recursively to handle nested arrays case
-    return value.map(itemValue => convertValuesToInstances(target, itemValue));
-  }
-  return convertValueToInstance(target, value);
-}
-
-export function convertArgsToInstance(argsMetadata: ArgsParamMetadata, args: ArgsDictionary) {
-  const ArgsClass = argsMetadata.getType() as ClassType;
-  const argsType = getArgsType(ArgsClass)!;
-
-  let argsFields = argsType.fields!;
-  let superClass = Object.getPrototypeOf(argsType.target);
-  while (superClass.prototype !== undefined) {
-    const superArgumentType = getArgsType(superClass);
-    if (superArgumentType) {
-      argsFields = [...argsFields, ...superArgumentType.fields!];
     }
     superClass = Object.getPrototypeOf(superClass);
   }
 
-  const transformedFields = argsFields.reduce<Record<string, any>>((fields, field) => {
-    const fieldValue = args[field.name];
-    // don't create property for nullable field
-    if (fieldValue !== undefined) {
-      const fieldTarget = field.getType();
-      // eslint-disable-next-line no-param-reassign
-      fields[field.name] = convertValuesToInstances(fieldTarget, fieldValue);
-    }
-    return fields;
-  }, {});
+  const compiledFields: CompiledField[] = [];
+  let undefinedKeys: string[] | null | undefined;
 
-  return convertToType(ArgsClass, transformedFields);
+  // Register converter shell before recursing to support circular InputTypes
+  const convertInput = (data: any): any => {
+    if (data == null) {
+      return data;
+    }
+    if (Array.isArray(data)) {
+      const len = data.length;
+      const out = new Array(len);
+      for (let i = 0; i < len; i += 1) {
+        out[i] = convertInput(data[i]);
+      }
+      return out;
+    }
+
+    if (undefinedKeys === undefined) {
+      undefinedKeys = getUndefinedOwnKeys(inputType.target);
+    }
+    const instance = createCleanInstance(inputType.target, data, undefinedKeys);
+    for (const field of compiledFields) {
+      const value = data[field.name];
+      if (value !== undefined) {
+        if (value === null || field.converter === undefined) {
+          instance[field.name] = value;
+        } else {
+          instance[field.name] = field.converter(value);
+        }
+      }
+    }
+    return instance;
+  };
+
+  compiledConverters.set(target, convertInput);
+
+  for (const field of inputFields) {
+    const fieldTarget = field.getType();
+    compiledFields.push({
+      name: field.name,
+      converter: compileValueConverter(fieldTarget, inputTypesMap, compiledConverters),
+    });
+  }
+
+  return convertInput;
 }
 
-export function convertArgToInstance(argMetadata: ArgParamMetadata, args: ArgsDictionary) {
-  const argValue = args[argMetadata.name];
-  const argTarget = argMetadata.getType();
-  return convertValuesToInstances(argTarget, argValue);
+export function compileArgsConverter(
+  argsClass: ClassType,
+  inputTypesMap: Map<TypeValue, ClassMetadata>,
+  argumentTypesMap: Map<TypeValue, ClassMetadata>,
+  compiledConverters: Map<TypeValue, ((value: any) => any) | null>,
+): (args: ArgsDictionary) => any {
+  const argsType = argumentTypesMap.get(argsClass)!;
+
+  let argsFields = argsType.fields!;
+  let superClass = Object.getPrototypeOf(argsType.target);
+  while (superClass && superClass.prototype !== undefined) {
+    const superArgumentType = argumentTypesMap.get(superClass);
+    if (superArgumentType) {
+      const existingFieldNames = new Set(argsFields.map(field => field.name));
+      const superFields = superArgumentType.fields!.filter(
+        field => !existingFieldNames.has(field.name),
+      );
+      if (superFields.length > 0) {
+        argsFields = [...argsFields, ...superFields];
+      }
+    }
+    superClass = Object.getPrototypeOf(superClass);
+  }
+
+  const compiledFields: CompiledField[] = argsFields.map(field => ({
+    name: field.name,
+    converter: compileValueConverter(field.getType(), inputTypesMap, compiledConverters),
+  }));
+
+  return createObjectConverter(argsClass, compiledFields);
 }

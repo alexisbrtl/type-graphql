@@ -83,7 +83,79 @@ export function wrapWithTypeOptions<T extends GraphQLType>(
   return gqlType as T;
 }
 
-const simpleTypes: Function[] = [String, Boolean, Number, Date, Array, Promise];
+const undefinedKeysCache = new WeakMap<Function, string[] | null>();
+
+export function getUndefinedOwnKeys(Target: Function): string[] | null {
+  let cached = undefinedKeysCache.get(Target);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const probe = new (Target as new () => Record<string, unknown>)();
+  const keys = Object.keys(probe);
+  const undefinedKeys: string[] = [];
+  for (const key of keys) {
+    if (probe[key] === undefined) {
+      undefinedKeys.push(key);
+    }
+  }
+  cached = undefinedKeys.length > 0 ? undefinedKeys : null;
+  undefinedKeysCache.set(Target, cached);
+  return cached;
+}
+
+function isSimpleConstructor(constructor: any): boolean {
+  return (
+    constructor === String ||
+    constructor === Boolean ||
+    constructor === Number ||
+    constructor === Date ||
+    constructor === Array ||
+    constructor === Promise
+  );
+}
+
+export function isScalarOrSimpleTarget(Target: any): boolean {
+  return typeof Target !== "function" || isSimpleConstructor(Target);
+}
+
+export function compileTargetConverter(Target: Function): (data: any) => any {
+  let undefinedKeys: string[] | null | undefined;
+  return (data: any) => {
+    if (data == null || data instanceof Target) {
+      return data;
+    }
+    const { constructor } = data;
+    if (constructor !== Object && isSimpleConstructor(constructor)) {
+      return data;
+    }
+    if (undefinedKeys === undefined) {
+      undefinedKeys = getUndefinedOwnKeys(Target);
+    }
+    const instance = new (Target as new () => Record<string, unknown>)();
+    if (undefinedKeys !== null) {
+      for (const key of undefinedKeys) {
+        if (instance[key] === undefined && !(key in data)) {
+          delete instance[key];
+        }
+      }
+    }
+    return Object.assign(instance, data);
+  };
+}
+
+export function instantiateTarget(Target: Function, data: object): object {
+  const undefinedKeys = getUndefinedOwnKeys(Target);
+  const instance = new (Target as new () => Record<string, unknown>)();
+  if (undefinedKeys !== null) {
+    for (const key of undefinedKeys) {
+      if (instance[key] === undefined && !(key in data)) {
+        delete instance[key];
+      }
+    }
+  }
+  return Object.assign(instance, data);
+}
+
 export function convertToType(Target: any, data?: object): object | undefined {
   // skip converting undefined and null
   if (data == null) {
@@ -94,7 +166,7 @@ export function convertToType(Target: any, data?: object): object | undefined {
     return data;
   }
   // skip converting simple types
-  if (simpleTypes.includes(data.constructor)) {
+  if (isSimpleConstructor(data.constructor)) {
     return data;
   }
   // skip converting already converted types
@@ -103,21 +175,14 @@ export function convertToType(Target: any, data?: object): object | undefined {
   }
   // convert array to instances
   if (Array.isArray(data)) {
-    return data.map(item => convertToType(Target, item));
-  }
-
-  // Create instance by calling constructor to initialize instance fields
-  const instance = new (Target as any)();
-
-  // Remove undefined properties that weren't provided in the input data
-  // This prevents optional @Field() decorated properties from being enumerable
-  for (const key of Object.keys(instance)) {
-    if (instance[key] === undefined && !(key in data)) {
-      delete instance[key];
+    const result = new Array(data.length);
+    for (let i = 0; i < data.length; i += 1) {
+      result[i] = convertToType(Target, data[i]);
     }
+    return result;
   }
 
-  return Object.assign(instance, data);
+  return instantiateTarget(Target, data);
 }
 
 export function getEnumValuesMap<T extends object>(enumObject: T) {

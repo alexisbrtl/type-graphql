@@ -54,6 +54,7 @@ import {
   type TypeResolver,
 } from "@/typings";
 import { ensureInstalledCorrectGraphQLPackage } from "@/utils/graphql-version";
+import { isPromiseLike } from "@/utils/isPromiseLike";
 import { BuildContext, type BuildContextOptions } from "./build-context";
 import {
   getFieldDefinitionNode,
@@ -62,7 +63,11 @@ import {
   getInterfaceTypeDefinitionNode,
   getObjectTypeDefinitionNode,
 } from "./definition-node";
-import { getFieldMetadataFromInputType, getFieldMetadataFromObjectType } from "./utils";
+import {
+  TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE,
+  getFieldMetadataFromInputType,
+  getFieldMetadataFromObjectType,
+} from "./utils";
 
 interface ObjectTypeInfo {
   target: Function;
@@ -127,6 +132,12 @@ export abstract class SchemaGenerator {
 
     this.checkForErrors(options);
     BuildContext.create(options);
+    for (const inputType of this.metadataStorage.inputTypes) {
+      BuildContext.inputTypesMap.set(inputType.target, inputType);
+    }
+    for (const argumentType of this.metadataStorage.argumentTypes) {
+      BuildContext.argumentTypesMap.set(argumentType.target, argumentType);
+    }
 
     this.buildTypesInfo(options.resolvers);
 
@@ -206,6 +217,7 @@ export abstract class SchemaGenerator {
       this.metadataStorage.unions.map(unionMetadata => {
         // use closure to capture values from this selected schema build
         const unionObjectTypesInfo: ObjectTypeInfo[] = [];
+        const constructorToTypeName = new Map<Function, string>();
         // called once after building all `objectTypesInfo`
         const typesThunk = () => {
           unionObjectTypesInfo.push(
@@ -213,8 +225,29 @@ export abstract class SchemaGenerator {
               .getClassTypes()
               .map(objectTypeCls => this.objectTypesInfoMap.get(objectTypeCls)!),
           );
+          for (const info of unionObjectTypesInfo) {
+            if (info) {
+              constructorToTypeName.set(info.target, info.type.name);
+            }
+          }
           return unionObjectTypesInfo.map(it => it.type);
         };
+        const defaultUnionResolveType: GraphQLTypeResolver<any, any> = instance => {
+          if (instance != null) {
+            const exactName = constructorToTypeName.get(instance.constructor);
+            if (exactName !== undefined) {
+              return exactName;
+            }
+            for (const info of unionObjectTypesInfo) {
+              if (info && instance instanceof info.target) {
+                return info.type.name;
+              }
+            }
+          }
+          throw new UnionResolveTypeError(unionMetadata);
+        };
+        (defaultUnionResolveType as any)[TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE] = true;
+
         const unionTypeInfo: UnionTypeInfo = {
           unionSymbol: unionMetadata.symbol,
           type: new GraphQLUnionType({
@@ -227,19 +260,7 @@ export abstract class SchemaGenerator {
                   // use closure captured `unionObjectTypesInfo`
                   unionObjectTypesInfo,
                 )
-              : instance => {
-                  const instanceTarget = unionMetadata
-                    .getClassTypes()
-                    .find(ObjectClassType => instance instanceof ObjectClassType);
-                  if (!instanceTarget) {
-                    throw new UnionResolveTypeError(unionMetadata);
-                  }
-                  // use closure captured `unionObjectTypesInfo`
-                  const objectTypeInfo = unionObjectTypesInfo.find(
-                    type => type.target === instanceTarget,
-                  );
-                  return objectTypeInfo?.type.name;
-                },
+              : defaultUnionResolveType,
           }),
         };
 
@@ -414,6 +435,26 @@ export abstract class SchemaGenerator {
         const implementingObjectTypesInfo = [...this.objectTypesInfoMap.values()].filter(
           objectTypesInfo => implementingObjectTypesTargets.includes(objectTypesInfo.target),
         );
+        const interfaceConstructorToTypeName = new Map<Function, string>();
+        for (const info of implementingObjectTypesInfo) {
+          interfaceConstructorToTypeName.set(info.target, info.type.name);
+        }
+
+        const defaultInterfaceResolveType: GraphQLTypeResolver<any, any> = instance => {
+          if (instance != null) {
+            const exactName = interfaceConstructorToTypeName.get(instance.constructor);
+            if (exactName !== undefined) {
+              return exactName;
+            }
+            for (const info of implementingObjectTypesInfo) {
+              if (instance instanceof info.target) {
+                return info.type.name;
+              }
+            }
+          }
+          throw new InterfaceResolveTypeError(interfaceType);
+        };
+        (defaultInterfaceResolveType as any)[TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE] = true;
 
         const interfaceTypeInfo: InterfaceTypeInfo = {
           metadata: interfaceType,
@@ -496,18 +537,7 @@ export abstract class SchemaGenerator {
             },
             resolveType: interfaceType.resolveType
               ? this.getResolveTypeFunction(interfaceType.resolveType, implementingObjectTypesInfo)
-              : instance => {
-                  const typeTarget = implementingObjectTypesTargets.find(
-                    typeCls => instance instanceof typeCls,
-                  );
-                  if (!typeTarget) {
-                    throw new InterfaceResolveTypeError(interfaceType);
-                  }
-                  const objectTypeInfo = implementingObjectTypesInfo.find(
-                    type => type.target === typeTarget,
-                  );
-                  return objectTypeInfo?.type.name;
-                },
+              : defaultInterfaceResolveType,
           }),
         };
 
@@ -926,13 +956,28 @@ export abstract class SchemaGenerator {
     resolveType: TypeResolver<TSource, TContext>,
     possibleObjectTypesInfo: ObjectTypeInfo[],
   ): GraphQLTypeResolver<TSource, TContext> {
-    return async (...args) => {
-      const resolvedType = await resolveType(...args);
+    let targetToNameMap: Map<Function, string> | undefined;
+    const mapResolvedType = (resolvedType: string | Function | null | undefined) => {
       if (!resolvedType || typeof resolvedType === "string") {
         return resolvedType ?? undefined;
       }
-      return possibleObjectTypesInfo.find(objectType => objectType.target === resolvedType)?.type
-        .name;
+      if (targetToNameMap === undefined) {
+        targetToNameMap = new Map<Function, string>();
+        for (const objectType of possibleObjectTypesInfo) {
+          if (objectType) {
+            targetToNameMap.set(objectType.target, objectType.type.name);
+          }
+        }
+      }
+      return targetToNameMap.get(resolvedType);
+    };
+
+    return (value, context, info, abstractType) => {
+      const resolvedType = resolveType(value, context, info, abstractType);
+      if (isPromiseLike(resolvedType)) {
+        return resolvedType.then(mapResolvedType);
+      }
+      return mapResolvedType(resolvedType);
     };
   }
 

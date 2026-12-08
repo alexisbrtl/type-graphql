@@ -7,6 +7,8 @@ import {
   type GraphQLObjectType,
 } from "graphql";
 
+export const TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE = Symbol("TypeGraphQLSimpleResolveType");
+
 export function getFieldMetadataFromInputType(type: GraphQLInputObjectType) {
   const fieldInfo = type.getFields();
   const typeFields = Object.keys(fieldInfo).reduce<GraphQLInputFieldConfigMap>(
