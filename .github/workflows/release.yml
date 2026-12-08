@@ -1,38 +1,29 @@
 name: release
 
 on:
-  workflow_run:
-    workflows:
-      - check
-    types:
-      - completed
+  push:
+    tags:
+      - "v*"
 
 permissions:
-  id-token: write # Required for OIDC
-  contents: read
+  contents: write
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   release:
-    name: Release package on NPM
+    name: Build & Publish GitHub Release (.tgz)
     runs-on: ubuntu-latest
-    if: github.event.workflow_run.conclusion == 'success' && github.ref_name == 'master' && startsWith(github.event.workflow_run.head_branch, 'v')
-    permissions:
-      contents: write
-      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_branch }}
 
       - name: Determine if version is prerelease
         id: prerelease
         env:
-          TYPE_GRAPHQL_VERSION: ${{ github.event.workflow_run.head_branch }}
+          TYPE_GRAPHQL_VERSION: ${{ github.ref_name }}
         run: |
           _prerelease=
           if printf "%s\n" "$TYPE_GRAPHQL_VERSION" | grep -q -P '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
@@ -46,49 +37,20 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24.x
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Install latest npm
-        run: |
-          npm install -g npm@latest
+          node-version: 22.x
 
       - name: Install Dependencies
+        run: npm ci
+
+      - name: Build & Pack Tarball
         run: |
-          npm ci
+          npm run build
+          npm pack --ignore-scripts
 
-      - name: Prepare package
-        run: |
-          npm run prepublishOnly
-        env:
-          TYPE_GRAPHQL_REF: ${{ github.event.workflow_run.head_branch }}
-
-      - name: Build Changelog
-        id: changelog
-        uses: mikepenz/release-changelog-builder-action@v5
-        with:
-          configuration: "./.github/configs/changelog.json"
-          failOnError: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Release
+      - name: Publish GitHub Release with .tgz
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.workflow_run.head_branch }}
-          body: ${{ steps.changelog.outputs.changelog }}
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
           prerelease: ${{ steps.prerelease.outputs.value == 'true' }}
-
-      - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          TYPE_GRAPHQL_PRERELEASE: ${{ steps.prerelease.outputs.value }}
-        run: |
-          _tag=
-          if [ "$TYPE_GRAPHQL_PRERELEASE" = "true" ]; then
-            _tag="next"
-          else
-            _tag="latest"
-          fi
-
-          npm publish --ignore-scripts --tag "$_tag"
+          files: type-graphql-*.tgz
