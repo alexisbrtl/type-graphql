@@ -1,25 +1,12 @@
 import { GraphQLScalarType } from "graphql";
-import { AuthMiddleware, IS_TRUSTED_MIDDLEWARE } from "@/helpers/auth-middleware";
-import { compileTargetConverter, convertToType, isScalarOrSimpleTarget } from "@/helpers/types";
+import { compileTargetConverter, isScalarOrSimpleTarget } from "@/helpers/types";
 import { type ClassMetadata, type ParamMetadata } from "@/metadata/definitions";
 import { type ValidateSettings } from "@/schema/build-context";
-import {
-  type AuthChecker,
-  type AuthMode,
-  type ClassType,
-  type ResolverData,
-  type ValidatorFn,
-} from "@/typings";
-import { type Middleware, type MiddlewareClass, type MiddlewareFn } from "@/typings/middleware";
-import { type IOCContainer } from "@/utils/container";
+import { type ClassType, type ResolverData, type ValidatorFn } from "@/typings";
 import { isPromiseLike } from "@/utils/isPromiseLike";
-import {
-  compileArgsConverter,
-  compileValueConverter,
-  convertArgToInstance,
-  convertArgsToInstance,
-} from "./convert-args";
-import { compileArgValidator, validateArg } from "./validate-arg";
+import { compileArgsConverter, compileValueConverter } from "./convert-args";
+import { type RootConversion } from "./resolver-plan";
+import { compileArgValidator } from "./validate-arg";
 
 type ParamExtractor = (
   root: any,
@@ -45,8 +32,7 @@ export interface CompiledParamsInvoker {
   needsResolverData: boolean;
   needsInfo: boolean;
   needsArgs: boolean;
-  rootTarget?: Function;
-  rootConverter?: (data: any) => any;
+  rootConversion?: RootConversion;
   isSingleRootParam?: boolean;
   directRootSimpleArgName?: string;
   hasOtherRootUsage?: boolean;
@@ -75,10 +61,8 @@ export function compileParamsInvoker(
   let needsInfo = false;
   let needsArgs = false;
   let canBeAsync = false;
-  let sharedRootTarget: Function | undefined;
-  let sharedRootConverter: ((data: any) => any) | undefined;
+  let sharedRootConversion: RootConversion | undefined;
   let hasOtherRootUsage = false;
-  let isSingleRootParam = false;
   let simpleArgAt1: string | undefined;
   let rootAt0 = false;
 
@@ -174,10 +158,9 @@ export function compileParamsInvoker(
           hasOtherRootUsage = true;
           return root => fastConvert(root[propertyName]);
         }
-        if (sharedRootTarget === undefined) {
-          sharedRootTarget = rootTarget as Function;
-          sharedRootConverter = fastConvert;
-        } else if (sharedRootTarget !== rootTarget) {
+        if (sharedRootConversion === undefined) {
+          sharedRootConversion = { target: rootTarget as Function, convert: fastConvert };
+        } else if (sharedRootConversion.target !== rootTarget) {
           hasOtherRootUsage = true;
         }
         if (paramInfo.index === 0) {
@@ -233,13 +216,13 @@ export function compileParamsInvoker(
 
   const count = extractors.length;
   const rootMeta =
-    !hasOtherRootUsage && sharedRootTarget !== undefined
-      ? { rootTarget: sharedRootTarget, rootConverter: sharedRootConverter }
+    !hasOtherRootUsage && sharedRootConversion !== undefined
+      ? { rootConversion: sharedRootConversion }
       : { hasOtherRootUsage: hasOtherRootUsage || undefined };
 
   if (count === 1) {
     const e0 = extractors[0];
-    isSingleRootParam = !hasOtherRootUsage && sharedRootTarget !== undefined;
+    const isSingleRootParam = !hasOtherRootUsage && sharedRootConversion !== undefined;
     if (!canBeAsync) {
       return {
         invoke: (targetInstance, method, root, args, context, info, resolverData) =>
@@ -275,7 +258,7 @@ export function compileParamsInvoker(
     if (!canBeAsync) {
       const directRootSimpleArgName =
         !hasOtherRootUsage &&
-        sharedRootTarget !== undefined &&
+        sharedRootConversion !== undefined &&
         rootAt0 &&
         simpleArgAt1 !== undefined
           ? simpleArgAt1
@@ -392,243 +375,4 @@ export function compileParamsInvoker(
     needsArgs,
     ...rootMeta,
   };
-}
-
-export function getParams(
-  params: ParamMetadata[],
-  resolverData: ResolverData<any>,
-  globalValidate: ValidateSettings,
-  globalValidateFn: ValidatorFn | undefined,
-): Promise<any[]> | any[] {
-  const paramValues = [...params]
-    .sort((a, b) => a.index - b.index)
-    // eslint-disable-next-line array-callback-return, consistent-return
-    .map(paramInfo => {
-      switch (paramInfo.kind) {
-        case "args":
-          return validateArg(
-            convertArgsToInstance(paramInfo, resolverData.args),
-            paramInfo.getType(),
-            resolverData,
-            globalValidate,
-            paramInfo.validateSettings,
-            globalValidateFn,
-            paramInfo.validateFn,
-          );
-
-        case "arg":
-          return validateArg(
-            convertArgToInstance(paramInfo, resolverData.args),
-            paramInfo.getType(),
-            resolverData,
-            globalValidate,
-            paramInfo.validateSettings,
-            globalValidateFn,
-            paramInfo.validateFn,
-          );
-
-        case "context":
-          if (paramInfo.propertyName) {
-            return resolverData.context[paramInfo.propertyName];
-          }
-          return resolverData.context;
-
-        case "root": {
-          const rootValue = paramInfo.propertyName
-            ? resolverData.root[paramInfo.propertyName]
-            : resolverData.root;
-
-          if (!paramInfo.getType) {
-            return rootValue;
-          }
-          return convertToType(paramInfo.getType(), rootValue);
-        }
-
-        case "info":
-          return resolverData.info;
-
-        case "custom":
-          if (paramInfo.options.arg) {
-            const arg = paramInfo.options.arg!;
-            const validated = validateArg(
-              convertArgToInstance(arg, resolverData.args),
-              arg.getType(),
-              resolverData,
-              globalValidate,
-              arg.validateSettings,
-              globalValidateFn,
-              arg.validateFn,
-            );
-            if (isPromiseLike(validated)) {
-              return validated.then(() => paramInfo.resolver(resolverData));
-            }
-            return paramInfo.resolver(resolverData);
-          }
-          return paramInfo.resolver(resolverData);
-
-        // no default
-      }
-    });
-
-  if (paramValues.some(isPromiseLike)) {
-    return Promise.all(paramValues);
-  }
-  return paramValues;
-}
-
-export function applyAuthChecker(
-  middlewares: Array<Middleware<any>>,
-  authChecker: AuthChecker<any, any> | undefined,
-  container: IOCContainer,
-  authMode: AuthMode,
-  roles: any[] | undefined,
-) {
-  if (authChecker && roles) {
-    middlewares.unshift(AuthMiddleware(authChecker, container, authMode, roles));
-  }
-}
-
-export type CompiledMiddlewareChain = (
-  resolverData: ResolverData<any>,
-  resolverHandlerFunction: () => any,
-) => any;
-
-function wrapSingleMiddleware(
-  container: IOCContainer,
-  middleware: Middleware<any>,
-  inner: CompiledMiddlewareChain,
-): CompiledMiddlewareChain {
-  // Fast path for internal trusted middlewares (e.g. AuthMiddleware)
-  if ((middleware as any)[IS_TRUSTED_MIDDLEWARE]) {
-    const trustedFn = middleware as MiddlewareFn<any>;
-    return (resolverData, finalHandler) =>
-      trustedFn(resolverData, () => inner(resolverData, finalHandler));
-  }
-
-  // Class middleware (detected once at schema build time)
-  if (middleware.prototype !== undefined) {
-    const MiddlewareCls = middleware as MiddlewareClass<any>;
-    if (container.isDefaultContainer) {
-      let cachedInstance: any;
-      return (resolverData, finalHandler) => {
-        if (cachedInstance === undefined) {
-          cachedInstance = container.getDefaultInstance(MiddlewareCls);
-        }
-        let nextCalled = false;
-        let nextResult: any;
-        const next = (): any => {
-          if (nextCalled) {
-            throw new Error("next() called multiple times");
-          }
-          nextCalled = true;
-          const innerRes = inner(resolverData, finalHandler);
-          if (isPromiseLike(innerRes)) {
-            return innerRes.then(val => {
-              nextResult = val;
-              return val;
-            });
-          }
-          nextResult = innerRes;
-          return innerRes;
-        };
-        const result = cachedInstance.use(resolverData, next);
-        if (isPromiseLike(result)) {
-          return result.then(val => (val !== undefined ? val : nextResult));
-        }
-        return result !== undefined ? result : nextResult;
-      };
-    }
-
-    return (resolverData, finalHandler) => {
-      let nextCalled = false;
-      let nextResult: any;
-      const next = (): any => {
-        if (nextCalled) {
-          throw new Error("next() called multiple times");
-        }
-        nextCalled = true;
-        const innerRes = inner(resolverData, finalHandler);
-        if (isPromiseLike(innerRes)) {
-          return innerRes.then(val => {
-            nextResult = val;
-            return val;
-          });
-        }
-        nextResult = innerRes;
-        return innerRes;
-      };
-      const instanceOrPromise = container.getInstance(MiddlewareCls, resolverData);
-      if (isPromiseLike(instanceOrPromise)) {
-        return instanceOrPromise.then(instance => {
-          const result = instance.use(resolverData, next);
-          if (isPromiseLike(result)) {
-            return result.then(val => (val !== undefined ? val : nextResult));
-          }
-          return result !== undefined ? result : nextResult;
-        });
-      }
-      const result = instanceOrPromise.use(resolverData, next);
-      if (isPromiseLike(result)) {
-        return result.then(val => (val !== undefined ? val : nextResult));
-      }
-      return result !== undefined ? result : nextResult;
-    };
-  }
-
-  // Function middleware
-  const middlewareFn = middleware as MiddlewareFn<any>;
-  return (resolverData, finalHandler) => {
-    let nextCalled = false;
-    let nextResult: any;
-    const next = (): any => {
-      if (nextCalled) {
-        throw new Error("next() called multiple times");
-      }
-      nextCalled = true;
-      const innerRes = inner(resolverData, finalHandler);
-      if (isPromiseLike(innerRes)) {
-        return innerRes.then(val => {
-          nextResult = val;
-          return val;
-        });
-      }
-      nextResult = innerRes;
-      return innerRes;
-    };
-    const result = middlewareFn(resolverData, next);
-    if (isPromiseLike(result)) {
-      return result.then(val => (val !== undefined ? val : nextResult));
-    }
-    return result !== undefined ? result : nextResult;
-  };
-}
-
-const terminalChain: CompiledMiddlewareChain = (_resolverData, finalHandler) => finalHandler();
-
-export function compileMiddlewareChain(
-  container: IOCContainer,
-  middlewares: Array<Middleware<any>>,
-): CompiledMiddlewareChain | undefined {
-  if (middlewares.length === 0) {
-    return undefined;
-  }
-
-  let chain: CompiledMiddlewareChain = terminalChain;
-  for (let i = middlewares.length - 1; i >= 0; i -= 1) {
-    chain = wrapSingleMiddleware(container, middlewares[i], chain);
-  }
-  return chain;
-}
-
-export function applyMiddlewares(
-  container: IOCContainer,
-  resolverData: ResolverData<any>,
-  middlewares: Array<Middleware<any>>,
-  resolverHandlerFunction: () => any,
-): any {
-  if (middlewares.length === 0) {
-    return resolverHandlerFunction();
-  }
-  const chain = compileMiddlewareChain(container, middlewares)!;
-  return chain(resolverData, resolverHandlerFunction);
 }

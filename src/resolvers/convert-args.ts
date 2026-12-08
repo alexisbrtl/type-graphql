@@ -1,25 +1,12 @@
 import { GraphQLScalarType } from "graphql";
 import { type TypeValue } from "@/decorators/types";
 import { convertToType, getUndefinedOwnKeys, isScalarOrSimpleTarget } from "@/helpers/types";
-import {
-  type ArgParamMetadata,
-  type ArgsParamMetadata,
-  type ClassMetadata,
-} from "@/metadata/definitions";
-import { getMetadataStorage } from "@/metadata/getMetadataStorage";
+import { type ClassMetadata } from "@/metadata/definitions";
 import { type ArgsDictionary, type ClassType } from "@/typings";
 
 interface CompiledField {
   name: string;
   converter: ((value: any) => any) | undefined;
-}
-
-function getInputTypeFromStorage(target: TypeValue): ClassMetadata | undefined {
-  return getMetadataStorage().inputTypes.find(t => t.target === target);
-}
-
-function getArgsTypeFromStorage(target: TypeValue): ClassMetadata | undefined {
-  return getMetadataStorage().argumentTypes.find(t => t.target === target);
 }
 
 function createCleanInstance(
@@ -199,46 +186,4 @@ export function compileArgsConverter(
   }));
 
   return createObjectConverter(argsClass, compiledFields);
-}
-
-// Legacy fallback helpers preserved for any direct callers
-export function convertArgsToInstance(argsMetadata: ArgsParamMetadata, args: ArgsDictionary) {
-  const ArgsClass = argsMetadata.getType() as ClassType;
-  const argsType = getArgsTypeFromStorage(ArgsClass)!;
-  const inputTypesMap = new Map<TypeValue, ClassMetadata>();
-  for (const inputType of getMetadataStorage().inputTypes) {
-    inputTypesMap.set(inputType.target, inputType);
-  }
-  const argumentTypesMap = new Map<TypeValue, ClassMetadata>();
-  for (const argType of getMetadataStorage().argumentTypes) {
-    argumentTypesMap.set(argType.target, argType);
-  }
-  const converter = compileArgsConverter(
-    argsType.target as ClassType,
-    inputTypesMap,
-    argumentTypesMap,
-    new Map(),
-  );
-  return converter(args);
-}
-
-export function convertArgToInstance(argMetadata: ArgParamMetadata, args: ArgsDictionary) {
-  const argValue = args[argMetadata.name];
-  const argTarget = argMetadata.getType();
-  const inputType = getInputTypeFromStorage(argTarget);
-  if (!inputType) {
-    if (argValue == null) {
-      return argValue;
-    }
-    if (isScalarOrSimpleTarget(argTarget) || argTarget instanceof GraphQLScalarType) {
-      return argValue;
-    }
-    return convertToType(argTarget, argValue);
-  }
-  const inputTypesMap = new Map<TypeValue, ClassMetadata>();
-  for (const it of getMetadataStorage().inputTypes) {
-    inputTypesMap.set(it.target, it);
-  }
-  const converter = compileValueConverter(argTarget, inputTypesMap, new Map());
-  return converter ? converter(argValue) : argValue;
 }

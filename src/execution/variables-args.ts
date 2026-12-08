@@ -18,7 +18,6 @@ import {
   typeFromAST,
   valueFromAST,
 } from "graphql";
-import { type CompiledResolverMeta } from "@/resolvers/create";
 import { objLiteralKey, propAccess } from "./selection-collector";
 
 export const EMPTY_ARGS: Record<string, any> = Object.freeze(Object.create(null));
@@ -280,14 +279,14 @@ export interface PreparedFieldArgs {
 export function prepareFieldArguments(
   fieldDef: GraphQLField<any, any>,
   fieldNode: FieldNode,
-  meta: CompiledResolverMeta | undefined,
+  canMutateArgs: boolean,
   varName: string,
   nonNullOpVars: ReadonlySet<string>,
   addRef: (val: any) => string,
 ): PreparedFieldArgs {
   if (fieldDef.args.length === 0) {
     return {
-      argsExpr: meta === undefined || meta.hasMiddlewares ? "{}" : "EMPTY_ARGS",
+      argsExpr: canMutateArgs ? "{}" : "EMPTY_ARGS",
       argsDeclCode: "",
       argsSetupCode: "",
     };
@@ -325,12 +324,12 @@ export function prepareFieldArguments(
   const staticKeys = Object.keys(staticArgs!);
   if (staticKeys.length === 0) {
     return {
-      argsExpr: meta && !meta.hasMiddlewares ? "EMPTY_ARGS" : "{}",
+      argsExpr: canMutateArgs ? "{}" : "EMPTY_ARGS",
       argsDeclCode: "",
       argsSetupCode: "",
     };
   }
-  if (meta && !meta.hasMiddlewares) {
+  if (!canMutateArgs) {
     return {
       argsExpr: addRef(staticArgs),
       argsDeclCode: "",

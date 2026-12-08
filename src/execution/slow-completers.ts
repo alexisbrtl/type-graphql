@@ -10,7 +10,7 @@ import {
   isObjectType,
   locatedError,
 } from "graphql";
-import { TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE } from "@/resolvers/create";
+import { TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE } from "@/schema/utils";
 import { isPromiseLike } from "@/utils/isPromiseLike";
 import {
   AsyncBatch,

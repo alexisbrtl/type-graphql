@@ -11,7 +11,7 @@ import {
   isNonNullType,
   isObjectType,
 } from "graphql";
-import { type CompiledResolverMeta, TYPE_GRAPHQL_RESOLVER_META } from "@/resolvers/create";
+import { type ResolverExecutionPlan, getResolverPlan } from "@/resolvers/resolver-plan";
 import { type InfoTemplate, type PathSpec } from "./path-info";
 import { type CollectedField, propAccess, unwrapOutputType } from "./selection-collector";
 import { prepareFieldArguments, tryCompileSingleArgValue } from "./variables-args";
@@ -128,15 +128,13 @@ export function emitFieldResolution(
   const fieldNodesRef = ctx.addRef(fieldNodes);
   const pathSpecRef = ctx.addRef(pathSpec);
   const resolveFn = fieldDef.resolve;
-  const meta: CompiledResolverMeta | undefined = resolveFn
-    ? (resolveFn as any)[TYPE_GRAPHQL_RESOLVER_META]
-    : undefined;
+  const plan: ResolverExecutionPlan | undefined = getResolverPlan(resolveFn);
 
   const unwrapped = unwrapOutputType(fieldDef.type);
+  const planNeedsInfo = plan === undefined || (plan.strategy === "handler" && plan.needsInfo);
   const needsInfoTpl =
     resolveFn === undefined ||
-    meta === undefined ||
-    meta.needsInfo ||
+    planNeedsInfo ||
     isAbstractType(unwrapped) ||
     (isObjectType(unwrapped) && Boolean(unwrapped.isTypeOf));
 
@@ -154,10 +152,11 @@ export function emitFieldResolution(
     : null;
 
   const fieldNode = fieldNodes[0];
+  const hasMiddlewares = plan === undefined || (plan.strategy === "handler" && plan.hasMiddlewares);
   const { argsExpr, argsDeclCode, argsSetupCode } = prepareFieldArguments(
     fieldDef,
     fieldNode,
-    meta,
+    hasMiddlewares,
     varName,
     ctx.nonNullOpVars,
     val => ctx.addRef(val),
@@ -177,22 +176,7 @@ export function emitFieldResolution(
     suppressPrefix,
   };
 
-  // Case 1: TypeGraphQL basic property field with NO middlewares
-  if (meta && meta.kind === "basic" && !meta.hasMiddlewares) {
-    return {
-      code: emitTryCatchField({
-        ...baseTryOpts,
-        tryBodyLines: [`${varName} = ${propAccess("src", meta.fieldName!)};`],
-      }),
-      isDefaultResolver: false,
-      argsExpr,
-      infoTplRef,
-      fieldNodesRef,
-      pathSpecRef,
-    };
-  }
-
-  // Case 2: No resolve function (simpleResolvers: true or raw graphql-js)
+  // No resolve function (simpleResolvers: true or raw graphql-js)
   if (resolveFn === undefined) {
     return {
       code: emitTryCatchField({
@@ -212,96 +196,128 @@ export function emitFieldResolution(
   }
 
   const convertedRootInfo =
-    meta && !meta.hasMiddlewares && meta.rootTarget && convertedRootMap
-      ? convertedRootMap.get(meta.rootTarget)
+    plan && plan.strategy !== "basic-property" && plan.rootConversion && convertedRootMap
+      ? convertedRootMap.get(plan.rootConversion.target)
       : undefined;
 
   const ensureConvertedRootLine = convertedRootInfo
     ? `if (${convertedRootInfo.varName} === undefined) ${convertedRootInfo.varName} = ${convertedRootInfo.converterRef}(src);`
     : "";
 
-  // Case 2b: Internal @ObjectType getter with NO middlewares (direct read on deduplicated root)
-  if (
-    meta &&
-    meta.kind === "internal" &&
-    meta.isGetter &&
-    !meta.hasMiddlewares &&
-    convertedRootInfo
-  ) {
-    return {
-      code: emitTryCatchField({
-        ...baseTryOpts,
-        tryBodyLines: [
-          ensureConvertedRootLine,
-          `${varName} = ${propAccess(convertedRootInfo.varName, meta.fieldName!)};`,
-        ],
-      }),
-      isDefaultResolver: false,
-      argsExpr,
-      infoTplRef,
-      fieldNodesRef,
-      pathSpecRef,
-    };
-  }
+  if (plan !== undefined) {
+    switch (plan.strategy) {
+      case "basic-property":
+        return {
+          code: emitTryCatchField({
+            ...baseTryOpts,
+            tryBodyLines: [`${varName} = ${propAccess("src", plan.fieldName)};`],
+          }),
+          isDefaultResolver: false,
+          argsExpr,
+          infoTplRef,
+          fieldNodesRef,
+          pathSpecRef,
+        };
 
-  // Case 2c: Direct 1-param @Root() handler or 0-param internal method with NO middlewares
-  if (meta && meta.directRootInvoke && !meta.hasMiddlewares && convertedRootInfo) {
-    const directRef = ctx.addRef(meta.directRootInvoke);
-    return {
-      code: emitTryCatchField({
-        ...baseTryOpts,
-        tryBodyLines: [
-          ensureConvertedRootLine,
-          `${varName} = ${directRef}(${convertedRootInfo.varName});`,
-        ],
-      }),
-      isDefaultResolver: false,
-      argsExpr,
-      infoTplRef,
-      fieldNodesRef,
-      pathSpecRef,
-    };
-  }
+      case "internal-getter":
+        if (convertedRootInfo) {
+          return {
+            code: emitTryCatchField({
+              ...baseTryOpts,
+              tryBodyLines: [
+                ensureConvertedRootLine,
+                `${varName} = ${propAccess(convertedRootInfo.varName, plan.fieldName)};`,
+              ],
+            }),
+            isDefaultResolver: false,
+            argsExpr,
+            infoTplRef,
+            fieldNodesRef,
+            pathSpecRef,
+          };
+        }
+        break;
 
-  // Case 2d: Direct 2-param (@Root(), @Arg(simpleName)) handler with NO middlewares (zero args object alloc)
-  if (
-    meta &&
-    meta.directRootArgInvoke &&
-    meta.directArgName &&
-    !meta.hasMiddlewares &&
-    convertedRootInfo
-  ) {
-    const directArgExpr = tryCompileSingleArgValue(
-      fieldDef,
-      fieldNode,
-      meta.directArgName,
-      ctx.nonNullOpVars,
-      val => ctx.addRef(val),
-    );
-    if (directArgExpr !== null) {
-      const directRef = ctx.addRef(meta.directRootArgInvoke);
-      return {
-        code: emitTryCatchField({
-          ...baseTryOpts,
-          tryBodyLines: [
-            ensureConvertedRootLine,
-            `${varName} = ${directRef}(${convertedRootInfo.varName}, ${directArgExpr});`,
-          ],
-        }),
-        isDefaultResolver: false,
-        argsExpr: "EMPTY_ARGS",
-        infoTplRef,
-        fieldNodesRef,
-        pathSpecRef,
-      };
+      case "direct-root":
+        if (convertedRootInfo) {
+          const directRef = ctx.addRef(plan.invoke);
+          return {
+            code: emitTryCatchField({
+              ...baseTryOpts,
+              tryBodyLines: [
+                ensureConvertedRootLine,
+                `${varName} = ${directRef}(${convertedRootInfo.varName});`,
+              ],
+            }),
+            isDefaultResolver: false,
+            argsExpr,
+            infoTplRef,
+            fieldNodesRef,
+            pathSpecRef,
+          };
+        }
+        break;
+
+      case "direct-root-arg":
+        if (convertedRootInfo) {
+          const directArgExpr = tryCompileSingleArgValue(
+            fieldDef,
+            fieldNode,
+            plan.argName,
+            ctx.nonNullOpVars,
+            val => ctx.addRef(val),
+          );
+          if (directArgExpr !== null) {
+            const directRef = ctx.addRef(plan.invoke);
+            return {
+              code: emitTryCatchField({
+                ...baseTryOpts,
+                tryBodyLines: [
+                  ensureConvertedRootLine,
+                  `${varName} = ${directRef}(${convertedRootInfo.varName}, ${directArgExpr});`,
+                ],
+              }),
+              isDefaultResolver: false,
+              argsExpr: "EMPTY_ARGS",
+              infoTplRef,
+              fieldNodesRef,
+              pathSpecRef,
+            };
+          }
+        }
+        break;
+
+      case "handler":
+        if (!plan.needsInfo) {
+          const resolveRef = ctx.addRef(resolveFn);
+          const srcExpr = convertedRootInfo ? convertedRootInfo.varName : "src";
+          return {
+            code: emitTryCatchField({
+              ...baseTryOpts,
+              preTryLines: [argsDeclCode],
+              tryBodyLines: [
+                ensureConvertedRootLine,
+                argsSetupCode,
+                `${varName} = ${resolveRef}(${srcExpr}, ${plan.needsArgs ? argsExpr : "EMPTY_ARGS"}, ctx, undefined);`,
+              ],
+            }),
+            isDefaultResolver: false,
+            argsExpr,
+            infoTplRef,
+            fieldNodesRef,
+            pathSpecRef,
+          };
+        }
+        break;
+
+      // no default
     }
   }
 
+  // Fallback for direct-root-arg with non-compilable arg or any handler needing full GraphQLResolveInfo
   const resolveRef = ctx.addRef(resolveFn);
   const srcExpr = convertedRootInfo ? convertedRootInfo.varName : "src";
-
-  // Case 3: Compiled TypeGraphQL resolver that does NOT need info
-  if (meta && !meta.needsInfo) {
+  if (plan !== undefined && !planNeedsInfo) {
     return {
       code: emitTryCatchField({
         ...baseTryOpts,
@@ -309,7 +325,7 @@ export function emitFieldResolution(
         tryBodyLines: [
           ensureConvertedRootLine,
           argsSetupCode,
-          `${varName} = ${resolveRef}(${srcExpr}, ${meta.needsArgs ? argsExpr : "EMPTY_ARGS"}, ctx, undefined);`,
+          `${varName} = ${resolveRef}(${srcExpr}, ${argsExpr}, ctx, undefined);`,
         ],
       }),
       isDefaultResolver: false,
@@ -320,7 +336,6 @@ export function emitFieldResolution(
     };
   }
 
-  // Case 4: Resolver needing full GraphQLResolveInfo
   const listIdxArg = listDepth === 0 ? "null" : "listIdx";
   return {
     code: emitTryCatchField({

@@ -1,5 +1,5 @@
 import { type GraphQLFieldResolver } from "graphql";
-import { AuthMiddleware, IS_TRUSTED_MIDDLEWARE } from "@/helpers/auth-middleware";
+import { AuthMiddleware } from "@/helpers/auth-middleware";
 import { compileTargetConverter } from "@/helpers/types";
 import {
   type BaseResolverMetadata,
@@ -8,28 +8,15 @@ import {
 } from "@/metadata/definitions";
 import { BuildContext } from "@/schema/build-context";
 import { type ResolverData } from "@/typings";
-import { type MiddlewareFn } from "@/typings/middleware";
 import { type IOCContainer } from "@/utils/container";
 import { isPromiseLike } from "@/utils/isPromiseLike";
-import { applyAuthChecker, compileMiddlewareChain, compileParamsInvoker } from "./helpers";
-
-export const TYPE_GRAPHQL_RESOLVER_META = Symbol("TypeGraphQLResolverMeta");
-
-export const TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE = Symbol("TypeGraphQLSimpleResolveType");
-
-export interface CompiledResolverMeta {
-  kind: "basic" | "handler" | "internal";
-  fieldName?: string;
-  isGetter?: boolean;
-  hasMiddlewares: boolean;
-  needsInfo: boolean;
-  needsArgs: boolean;
-  rootTarget?: Function;
-  rootConverter?: (data: any) => any;
-  directRootInvoke?: (convertedRoot: any) => any;
-  directRootArgInvoke?: (convertedRoot: any, argValue: any) => any;
-  directArgName?: string;
-}
+import { compileParamsInvoker } from "./helpers";
+import {
+  applyAuthChecker,
+  compileBasicFieldMiddlewareResolver,
+  compileMiddlewareChain,
+} from "./middleware-chain";
+import { type RootConversion, attachResolverPlan } from "./resolver-plan";
 
 function getPropertyDescriptorInChain(
   proto: any,
@@ -44,15 +31,6 @@ function getPropertyDescriptorInChain(
     current = Object.getPrototypeOf(current);
   }
   return undefined;
-}
-
-function attachMeta(
-  resolver: GraphQLFieldResolver<any, any, any>,
-  meta: CompiledResolverMeta,
-): GraphQLFieldResolver<any, any, any> {
-  // eslint-disable-next-line no-param-reassign
-  (resolver as any)[TYPE_GRAPHQL_RESOLVER_META] = meta;
-  return resolver;
 }
 
 export function createHandlerResolver(
@@ -87,20 +65,23 @@ export function createHandlerResolver(
   if (container.isDefaultContainer) {
     let cachedInstance: any;
     let cachedMethod: Function | undefined;
+    const initTarget = () => {
+      cachedInstance = container.getDefaultInstance(target);
+      cachedMethod = cachedInstance[methodName];
+    };
 
     if (middlewareChain === undefined) {
       if (!needsResolverData) {
         if (invoker.paramCount === 0) {
-          return attachMeta(
+          return attachResolverPlan(
             () => {
               if (cachedInstance === undefined) {
-                cachedInstance = container.getDefaultInstance(target);
-                cachedMethod = cachedInstance[methodName];
+                initTarget();
               }
               return cachedMethod!.call(cachedInstance);
             },
             {
-              kind: "handler",
+              strategy: "handler",
               hasMiddlewares: false,
               needsInfo: false,
               needsArgs: false,
@@ -110,102 +91,97 @@ export function createHandlerResolver(
 
         if (invoker.syncSingleExtractor !== undefined) {
           const e0 = invoker.syncSingleExtractor;
-          const directRootInvoke = invoker.isSingleRootParam
-            ? (convertedRoot: any) => {
+          const resolver: GraphQLFieldResolver<any, any, any> = (root, args, context, info) => {
+            if (cachedInstance === undefined) {
+              initTarget();
+            }
+            return cachedMethod!.call(cachedInstance, e0(root, args, context, info, undefined));
+          };
+          if (invoker.isSingleRootParam && invoker.rootConversion !== undefined) {
+            return attachResolverPlan(resolver, {
+              strategy: "direct-root",
+              rootConversion: invoker.rootConversion,
+              invoke: (convertedRoot: any) => {
                 if (cachedInstance === undefined) {
-                  cachedInstance = container.getDefaultInstance(target);
-                  cachedMethod = cachedInstance[methodName];
+                  initTarget();
                 }
                 return cachedMethod!.call(cachedInstance, convertedRoot);
-              }
-            : undefined;
-          return attachMeta(
-            (root, args, context, info) => {
-              if (cachedInstance === undefined) {
-                cachedInstance = container.getDefaultInstance(target);
-                cachedMethod = cachedInstance[methodName];
-              }
-              return cachedMethod!.call(cachedInstance, e0(root, args, context, info, undefined));
-            },
-            {
-              kind: "handler",
-              hasMiddlewares: false,
-              needsInfo: invoker.needsInfo,
-              needsArgs: invoker.needsArgs,
-              rootTarget: invoker.rootTarget,
-              rootConverter: invoker.rootConverter,
-              directRootInvoke,
-            },
-          );
+              },
+            });
+          }
+          return attachResolverPlan(resolver, {
+            strategy: "handler",
+            hasMiddlewares: false,
+            needsInfo: invoker.needsInfo,
+            needsArgs: invoker.needsArgs,
+            rootConversion: invoker.rootConversion,
+          });
         }
 
         if (invoker.syncTwoExtractors !== undefined) {
           const [e0, e1] = invoker.syncTwoExtractors;
-          const directRootArgInvoke =
-            invoker.directRootSimpleArgName !== undefined
-              ? (convertedRoot: any, argValue: any) => {
-                  if (cachedInstance === undefined) {
-                    cachedInstance = container.getDefaultInstance(target);
-                    cachedMethod = cachedInstance[methodName];
-                  }
-                  return cachedMethod!.call(cachedInstance, convertedRoot, argValue);
+          const resolver: GraphQLFieldResolver<any, any, any> = (root, args, context, info) => {
+            if (cachedInstance === undefined) {
+              initTarget();
+            }
+            return cachedMethod!.call(
+              cachedInstance,
+              e0(root, args, context, info, undefined),
+              e1(root, args, context, info, undefined),
+            );
+          };
+          if (
+            invoker.directRootSimpleArgName !== undefined &&
+            invoker.rootConversion !== undefined
+          ) {
+            return attachResolverPlan(resolver, {
+              strategy: "direct-root-arg",
+              rootConversion: invoker.rootConversion,
+              argName: invoker.directRootSimpleArgName,
+              invoke: (convertedRoot: any, argValue: any) => {
+                if (cachedInstance === undefined) {
+                  initTarget();
                 }
-              : undefined;
-          return attachMeta(
-            (root, args, context, info) => {
-              if (cachedInstance === undefined) {
-                cachedInstance = container.getDefaultInstance(target);
-                cachedMethod = cachedInstance[methodName];
-              }
-              return cachedMethod!.call(
-                cachedInstance,
-                e0(root, args, context, info, undefined),
-                e1(root, args, context, info, undefined),
-              );
-            },
-            {
-              kind: "handler",
-              hasMiddlewares: false,
-              needsInfo: invoker.needsInfo,
-              needsArgs: invoker.needsArgs,
-              rootTarget: invoker.rootTarget,
-              rootConverter: invoker.rootConverter,
-              directRootArgInvoke,
-              directArgName: invoker.directRootSimpleArgName,
-            },
-          );
+                return cachedMethod!.call(cachedInstance, convertedRoot, argValue);
+              },
+            });
+          }
+          return attachResolverPlan(resolver, {
+            strategy: "handler",
+            hasMiddlewares: false,
+            needsInfo: invoker.needsInfo,
+            needsArgs: invoker.needsArgs,
+            rootConversion: invoker.rootConversion,
+          });
         }
 
-        return attachMeta(
+        return attachResolverPlan(
           (root, args, context, info) => {
             if (cachedInstance === undefined) {
-              cachedInstance = container.getDefaultInstance(target);
-              cachedMethod = cachedInstance[methodName];
+              initTarget();
             }
             return invoke(cachedInstance, cachedMethod!, root, args, context, info, undefined);
           },
           {
-            kind: "handler",
+            strategy: "handler",
             hasMiddlewares: false,
             needsInfo: invoker.needsInfo,
             needsArgs: invoker.needsArgs,
-            rootTarget: invoker.rootTarget,
-            rootConverter: invoker.rootConverter,
+            rootConversion: invoker.rootConversion,
           },
         );
       }
 
-      return attachMeta(
+      return attachResolverPlan(
         (root, args, context, info) => {
           if (cachedInstance === undefined) {
-            cachedInstance = container.getDefaultInstance(target);
-            cachedMethod = cachedInstance[methodName];
+            initTarget();
           }
           const resolverData: ResolverData<any> = { root, args, context, info };
           return invoke(cachedInstance, cachedMethod!, root, args, context, info, resolverData);
         },
         {
-          kind: "handler",
+          strategy: "handler",
           hasMiddlewares: false,
           needsInfo: true,
           needsArgs: true,
@@ -213,11 +189,10 @@ export function createHandlerResolver(
       );
     }
 
-    return attachMeta(
+    return attachResolverPlan(
       (root, args, context, info) => {
         if (cachedInstance === undefined) {
-          cachedInstance = container.getDefaultInstance(target);
-          cachedMethod = cachedInstance[methodName];
+          initTarget();
         }
         const resolverData: ResolverData<any> = { root, args, context, info };
         return middlewareChain(resolverData, () =>
@@ -225,7 +200,7 @@ export function createHandlerResolver(
         );
       },
       {
-        kind: "handler",
+        strategy: "handler",
         hasMiddlewares: true,
         needsInfo: true,
         needsArgs: true,
@@ -235,7 +210,7 @@ export function createHandlerResolver(
 
   // Custom IOC container path
   if (middlewareChain === undefined) {
-    return attachMeta(
+    return attachResolverPlan(
       (root, args, context, info) => {
         const resolverData: ResolverData<any> = { root, args, context, info };
         const targetInstanceOrPromise: Promise<any> | any = container.getInstance(
@@ -266,7 +241,7 @@ export function createHandlerResolver(
         );
       },
       {
-        kind: "handler",
+        strategy: "handler",
         hasMiddlewares: false,
         needsInfo: true,
         needsArgs: true,
@@ -274,7 +249,7 @@ export function createHandlerResolver(
     );
   }
 
-  return attachMeta(
+  return attachResolverPlan(
     (root, args, context, info) => {
       const resolverData: ResolverData<any> = { root, args, context, info };
       const targetInstanceOrPromise: Promise<any> | any = container.getInstance(
@@ -309,7 +284,7 @@ export function createHandlerResolver(
       );
     },
     {
-      kind: "handler",
+      strategy: "handler",
       hasMiddlewares: true,
       needsInfo: true,
       needsArgs: true,
@@ -344,29 +319,25 @@ export function createAdvancedFieldResolver(
   const descriptor = getPropertyDescriptorInChain(targetType.prototype, methodName);
   const isGetter = descriptor !== undefined && typeof descriptor.get === "function";
   const convertRoot = compileTargetConverter(targetType);
+  const rootConversion: RootConversion = { target: targetType, convert: convertRoot };
 
   if (isGetter) {
     if (middlewareChain === undefined) {
-      return attachMeta(root => convertRoot(root)[methodName], {
-        kind: "internal",
+      return attachResolverPlan(root => convertRoot(root)[methodName], {
+        strategy: "internal-getter",
         fieldName: methodName,
-        isGetter: true,
-        hasMiddlewares: false,
-        needsInfo: false,
-        needsArgs: false,
-        rootTarget: targetType,
-        rootConverter: convertRoot,
+        rootConversion,
       });
     }
 
-    return attachMeta(
+    return attachResolverPlan(
       (root, args, context, info) => {
         const resolverData: ResolverData<any> = { root, args, context, info };
         const targetInstance: any = convertRoot(root);
         return middlewareChain(resolverData, () => targetInstance[methodName]);
       },
       {
-        kind: "internal",
+        strategy: "handler",
         hasMiddlewares: true,
         needsInfo: true,
         needsArgs: true,
@@ -388,39 +359,41 @@ export function createAdvancedFieldResolver(
     if (!needsResolverData) {
       const canShareConvertedRoot =
         !invoker.hasOtherRootUsage &&
-        (invoker.rootTarget === undefined || invoker.rootTarget === targetType);
-      const directRootInvoke =
-        invoker.paramCount === 0
-          ? (targetInstance: any) => {
-              const handlerOrGetterValue = targetInstance[methodName];
-              if (typeof handlerOrGetterValue !== "function") {
-                return handlerOrGetterValue;
-              }
-              return handlerOrGetterValue.call(targetInstance);
+        (invoker.rootConversion === undefined || invoker.rootConversion.target === targetType);
+
+      const resolver: GraphQLFieldResolver<any, any, any> = (root, args, context, info) => {
+        const targetInstance: any = convertRoot(root);
+        const handlerOrGetterValue = targetInstance[methodName];
+        if (typeof handlerOrGetterValue !== "function") {
+          return handlerOrGetterValue;
+        }
+        return invoke(targetInstance, handlerOrGetterValue, root, args, context, info, undefined);
+      };
+
+      if (canShareConvertedRoot && invoker.paramCount === 0) {
+        return attachResolverPlan(resolver, {
+          strategy: "direct-root",
+          rootConversion,
+          invoke: (targetInstance: any) => {
+            const handlerOrGetterValue = targetInstance[methodName];
+            if (typeof handlerOrGetterValue !== "function") {
+              return handlerOrGetterValue;
             }
-          : undefined;
-      return attachMeta(
-        (root, args, context, info) => {
-          const targetInstance: any = convertRoot(root);
-          const handlerOrGetterValue = targetInstance[methodName];
-          if (typeof handlerOrGetterValue !== "function") {
-            return handlerOrGetterValue;
-          }
-          return invoke(targetInstance, handlerOrGetterValue, root, args, context, info, undefined);
-        },
-        {
-          kind: "internal",
-          hasMiddlewares: false,
-          needsInfo: invoker.needsInfo,
-          needsArgs: invoker.needsArgs,
-          rootTarget: canShareConvertedRoot ? targetType : undefined,
-          rootConverter: canShareConvertedRoot ? convertRoot : undefined,
-          directRootInvoke,
-        },
-      );
+            return handlerOrGetterValue.call(targetInstance);
+          },
+        });
+      }
+
+      return attachResolverPlan(resolver, {
+        strategy: "handler",
+        hasMiddlewares: false,
+        needsInfo: invoker.needsInfo,
+        needsArgs: invoker.needsArgs,
+        rootConversion: canShareConvertedRoot ? rootConversion : undefined,
+      });
     }
 
-    return attachMeta(
+    return attachResolverPlan(
       (root, args, context, info) => {
         const resolverData: ResolverData<any> = { root, args, context, info };
         const targetInstance: any = convertRoot(root);
@@ -439,7 +412,7 @@ export function createAdvancedFieldResolver(
         );
       },
       {
-        kind: "internal",
+        strategy: "handler",
         hasMiddlewares: false,
         needsInfo: true,
         needsArgs: true,
@@ -447,7 +420,7 @@ export function createAdvancedFieldResolver(
     );
   }
 
-  return attachMeta(
+  return attachResolverPlan(
     (root, args, context, info) => {
       const resolverData: ResolverData<any> = { root, args, context, info };
       const targetInstance: any = convertRoot(root);
@@ -468,7 +441,7 @@ export function createAdvancedFieldResolver(
       });
     },
     {
-      kind: "internal",
+      strategy: "handler",
       hasMiddlewares: true,
       needsInfo: true,
       needsArgs: true,
@@ -486,79 +459,16 @@ export function createBasicFieldResolver(
   const fieldName = fieldMetadata.name;
 
   if (middlewares.length === 0) {
-    return attachMeta(root => root[fieldName], {
-      kind: "basic",
+    return attachResolverPlan(root => root[fieldName], {
+      strategy: "basic-property",
       fieldName,
-      hasMiddlewares: false,
-      needsInfo: false,
-      needsArgs: false,
     });
   }
 
-  // Fast specialized paths for single middleware on basic fields (very common: single global middleware or @Authorized)
-  if (middlewares.length === 1) {
-    const mw0 = middlewares[0];
-    if ((mw0 as any)[IS_TRUSTED_MIDDLEWARE]) {
-      const trustedFn = mw0 as MiddlewareFn<any>;
-      return attachMeta(
-        (root, args, context, info) =>
-          trustedFn({ root, args, context, info }, () => root[fieldName]),
-        {
-          kind: "basic",
-          fieldName,
-          hasMiddlewares: true,
-          needsInfo: true,
-          needsArgs: true,
-        },
-      );
-    }
-    if (mw0.prototype === undefined) {
-      const fn0 = mw0 as MiddlewareFn<any>;
-      return attachMeta(
-        (root, args, context, info) => {
-          const resolverData: ResolverData<any> = { root, args, context, info };
-          let nextCalled = false;
-          let nextResult: any;
-          const result = fn0(resolverData, () => {
-            if (nextCalled) {
-              throw new Error("next() called multiple times");
-            }
-            nextCalled = true;
-            const val = root[fieldName];
-            if (isPromiseLike(val)) {
-              return val.then(v => {
-                nextResult = v;
-                return v;
-              });
-            }
-            nextResult = val;
-            return val;
-          });
-          if (isPromiseLike(result)) {
-            return result.then(val => (val !== undefined ? val : nextResult));
-          }
-          return result !== undefined ? result : nextResult;
-        },
-        {
-          kind: "basic",
-          fieldName,
-          hasMiddlewares: true,
-          needsInfo: true,
-          needsArgs: true,
-        },
-      );
-    }
-  }
-
-  const middlewareChain = compileMiddlewareChain(container, middlewares)!;
-  return attachMeta(
-    (root, args, context, info) => {
-      const resolverData: ResolverData<any> = { root, args, context, info };
-      return middlewareChain(resolverData, () => root[fieldName]);
-    },
+  return attachResolverPlan(
+    compileBasicFieldMiddlewareResolver(container, middlewares, fieldName),
     {
-      kind: "basic",
-      fieldName,
+      strategy: "handler",
       hasMiddlewares: true,
       needsInfo: true,
       needsArgs: true,

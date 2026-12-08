@@ -113,36 +113,3 @@ export function compileArgValidator(
     return runClassValidator(validateOrRejectOrPromise, argValue, validatorOptions);
   };
 }
-
-export function validateArg(
-  argValue: any | undefined,
-  argType: TypeValue,
-  resolverData: ResolverData,
-  globalValidateSettings: ValidateSettings,
-  argValidateSettings: ValidateSettings | undefined,
-  globalValidateFn: ValidatorFn | undefined,
-  argValidateFn: ValidatorFn | undefined,
-): any | Promise<any | undefined> {
-  const validateFn = argValidateFn ?? globalValidateFn;
-  if (typeof validateFn === "function") {
-    const result = validateFn(argValue, argType, resolverData);
-    if (isPromiseLike(result)) {
-      return result.then(() => argValue);
-    }
-    return argValue;
-  }
-
-  const validate = argValidateSettings !== undefined ? argValidateSettings : globalValidateSettings;
-  if (validate === false || !shouldArgBeValidated(argValue)) {
-    return argValue;
-  }
-
-  const validatorOptions = buildValidatorOptions(globalValidateSettings, argValidateSettings);
-  const validateOrRejectOrPromise = getValidateOrReject();
-  if (isPromiseLike(validateOrRejectOrPromise)) {
-    return validateOrRejectOrPromise.then(validateOrReject =>
-      runClassValidator(validateOrReject, argValue, validatorOptions),
-    );
-  }
-  return runClassValidator(validateOrRejectOrPromise, argValue, validatorOptions);
-}

@@ -15,7 +15,7 @@ import {
   isObjectType,
   isScalarType,
 } from "graphql";
-import { TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE } from "@/resolvers/create";
+import { TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE } from "@/schema/utils";
 import { emitBatchChildDispatch, emitWrappedBatchHandlerCode } from "./async-batch";
 import { type CodegenContext } from "./field-resolution";
 import { type InfoTemplate, buildPathSpec } from "./path-info";

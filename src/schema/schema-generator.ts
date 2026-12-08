@@ -42,7 +42,6 @@ import { type ObjectClassMetadata } from "@/metadata/definitions/object-class-me
 import { getMetadataStorage } from "@/metadata/getMetadataStorage";
 import { type MetadataStorage } from "@/metadata/metadata-storage";
 import {
-  TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE,
   createAdvancedFieldResolver,
   createBasicFieldResolver,
   createHandlerResolver,
@@ -64,7 +63,11 @@ import {
   getInterfaceTypeDefinitionNode,
   getObjectTypeDefinitionNode,
 } from "./definition-node";
-import { getFieldMetadataFromInputType, getFieldMetadataFromObjectType } from "./utils";
+import {
+  TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE,
+  getFieldMetadataFromInputType,
+  getFieldMetadataFromObjectType,
+} from "./utils";
 
 interface ObjectTypeInfo {
   target: Function;

@@ -17,7 +17,7 @@ import {
   isNonNullType,
   isObjectType,
 } from "graphql";
-import { type CompiledResolverMeta, TYPE_GRAPHQL_RESOLVER_META } from "@/resolvers/create";
+import { getResolverPlan } from "@/resolvers/resolver-plan";
 import { type MaybePromise } from "@/typings";
 import { isPromiseLike } from "@/utils/isPromiseLike";
 import { type ObjectExecFn, emitBatchObjectEnqueueFn } from "./async-batch";
@@ -88,24 +88,20 @@ function collectSharedRootConversions(
   for (const cf of collectedFields) {
     if (cf.fieldName !== "__typename") {
       const fieldDef = schemaFields[cf.fieldName];
-      const resolveFn = fieldDef?.resolve;
-      const meta: CompiledResolverMeta | undefined = resolveFn
-        ? (resolveFn as any)[TYPE_GRAPHQL_RESOLVER_META]
-        : undefined;
-      if (meta && !meta.hasMiddlewares && meta.rootTarget && meta.rootConverter) {
-        const existing = rootUsageCounts.get(meta.rootTarget);
-        const isDirect = Boolean(
-          meta.isGetter || meta.directRootInvoke || meta.directRootArgInvoke,
-        );
+      const plan = getResolverPlan(fieldDef?.resolve);
+      if (plan && plan.strategy !== "basic-property" && plan.rootConversion) {
+        const { target, convert } = plan.rootConversion;
+        const existing = rootUsageCounts.get(target);
+        const isDirect = plan.strategy !== "handler";
         if (existing) {
           existing.count += 1;
           if (isDirect) {
             existing.hasDirect = true;
           }
         } else {
-          rootUsageCounts.set(meta.rootTarget, {
+          rootUsageCounts.set(target, {
             count: 1,
-            converter: meta.rootConverter,
+            converter: convert,
             hasDirect: isDirect,
           });
         }
