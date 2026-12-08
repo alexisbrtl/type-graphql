@@ -41,9 +41,15 @@ export interface CompiledParamsInvoker {
   ) => any;
   paramCount: number;
   syncSingleExtractor?: ParamExtractor;
+  syncTwoExtractors?: [ParamExtractor, ParamExtractor];
   needsResolverData: boolean;
   needsInfo: boolean;
   needsArgs: boolean;
+  rootTarget?: Function;
+  rootConverter?: (data: any) => any;
+  isSingleRootParam?: boolean;
+  directRootSimpleArgName?: string;
+  hasOtherRootUsage?: boolean;
 }
 
 export function compileParamsInvoker(
@@ -69,6 +75,12 @@ export function compileParamsInvoker(
   let needsInfo = false;
   let needsArgs = false;
   let canBeAsync = false;
+  let sharedRootTarget: Function | undefined;
+  let sharedRootConverter: ((data: any) => any) | undefined;
+  let hasOtherRootUsage = false;
+  let isSingleRootParam = false;
+  let simpleArgAt1: string | undefined;
+  let rootAt0 = false;
 
   const extractors: ParamExtractor[] = sortedParams.map(paramInfo => {
     switch (paramInfo.kind) {
@@ -111,6 +123,9 @@ export function compileParamsInvoker(
           paramInfo.validateFn,
         );
         if (!converter && !validator) {
+          if (paramInfo.index === 1) {
+            simpleArgAt1 = argName;
+          }
           return (_root, args) => args[argName];
         }
         if (converter && !validator) {
@@ -140,6 +155,7 @@ export function compileParamsInvoker(
       case "root": {
         const { propertyName, getType } = paramInfo;
         if (!getType) {
+          hasOtherRootUsage = true;
           if (propertyName) {
             return root => root[propertyName];
           }
@@ -147,6 +163,7 @@ export function compileParamsInvoker(
         }
         const rootTarget = getType();
         if (isScalarOrSimpleTarget(rootTarget) || rootTarget instanceof GraphQLScalarType) {
+          hasOtherRootUsage = true;
           if (propertyName) {
             return root => root[propertyName];
           }
@@ -154,7 +171,17 @@ export function compileParamsInvoker(
         }
         const fastConvert = compileTargetConverter(rootTarget as Function);
         if (propertyName) {
+          hasOtherRootUsage = true;
           return root => fastConvert(root[propertyName]);
+        }
+        if (sharedRootTarget === undefined) {
+          sharedRootTarget = rootTarget as Function;
+          sharedRootConverter = fastConvert;
+        } else if (sharedRootTarget !== rootTarget) {
+          hasOtherRootUsage = true;
+        }
+        if (paramInfo.index === 0) {
+          rootAt0 = true;
         }
         return root => fastConvert(root);
       }
@@ -205,9 +232,14 @@ export function compileParamsInvoker(
   });
 
   const count = extractors.length;
+  const rootMeta =
+    !hasOtherRootUsage && sharedRootTarget !== undefined
+      ? { rootTarget: sharedRootTarget, rootConverter: sharedRootConverter }
+      : { hasOtherRootUsage: hasOtherRootUsage || undefined };
 
   if (count === 1) {
     const e0 = extractors[0];
+    isSingleRootParam = !hasOtherRootUsage && sharedRootTarget !== undefined;
     if (!canBeAsync) {
       return {
         invoke: (targetInstance, method, root, args, context, info, resolverData) =>
@@ -217,6 +249,8 @@ export function compileParamsInvoker(
         needsResolverData,
         needsInfo,
         needsArgs,
+        ...rootMeta,
+        isSingleRootParam: isSingleRootParam || undefined,
       };
     }
     return {
@@ -231,6 +265,7 @@ export function compileParamsInvoker(
       needsResolverData,
       needsInfo,
       needsArgs,
+      ...rootMeta,
     };
   }
 
@@ -238,6 +273,13 @@ export function compileParamsInvoker(
     const e0 = extractors[0];
     const e1 = extractors[1];
     if (!canBeAsync) {
+      const directRootSimpleArgName =
+        !hasOtherRootUsage &&
+        sharedRootTarget !== undefined &&
+        rootAt0 &&
+        simpleArgAt1 !== undefined
+          ? simpleArgAt1
+          : undefined;
       return {
         invoke: (targetInstance, method, root, args, context, info, resolverData) =>
           method.call(
@@ -246,9 +288,12 @@ export function compileParamsInvoker(
             e1(root, args, context, info, resolverData),
           ),
         paramCount: 2,
+        syncTwoExtractors: [e0, e1],
         needsResolverData,
         needsInfo,
         needsArgs,
+        ...rootMeta,
+        directRootSimpleArgName,
       };
     }
     return {
@@ -264,6 +309,7 @@ export function compileParamsInvoker(
       needsResolverData,
       needsInfo,
       needsArgs,
+      ...rootMeta,
     };
   }
 
@@ -284,6 +330,7 @@ export function compileParamsInvoker(
         needsResolverData,
         needsInfo,
         needsArgs,
+        ...rootMeta,
       };
     }
     return {
@@ -302,6 +349,7 @@ export function compileParamsInvoker(
       needsResolverData,
       needsInfo,
       needsArgs,
+      ...rootMeta,
     };
   }
 
@@ -318,6 +366,7 @@ export function compileParamsInvoker(
       needsResolverData,
       needsInfo,
       needsArgs,
+      ...rootMeta,
     };
   }
 
@@ -341,6 +390,7 @@ export function compileParamsInvoker(
     needsResolverData,
     needsInfo,
     needsArgs,
+    ...rootMeta,
   };
 }
 

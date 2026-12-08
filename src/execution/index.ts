@@ -1,3 +1,4 @@
+export { type ApolloServerPluginOptions, createApolloServerPlugin } from "./apollo-plugin";
 export {
   type CompiledExecutionArgs,
   type CompiledQuery,

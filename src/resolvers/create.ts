@@ -20,9 +20,15 @@ export const TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE = Symbol("TypeGraphQLSimpleResolve
 export interface CompiledResolverMeta {
   kind: "basic" | "handler" | "internal";
   fieldName?: string;
+  isGetter?: boolean;
   hasMiddlewares: boolean;
   needsInfo: boolean;
   needsArgs: boolean;
+  rootTarget?: Function;
+  rootConverter?: (data: any) => any;
+  directRootInvoke?: (convertedRoot: any) => any;
+  directRootArgInvoke?: (convertedRoot: any, argValue: any) => any;
+  directArgName?: string;
 }
 
 function getPropertyDescriptorInChain(
@@ -104,6 +110,15 @@ export function createHandlerResolver(
 
         if (invoker.syncSingleExtractor !== undefined) {
           const e0 = invoker.syncSingleExtractor;
+          const directRootInvoke = invoker.isSingleRootParam
+            ? (convertedRoot: any) => {
+                if (cachedInstance === undefined) {
+                  cachedInstance = container.getDefaultInstance(target);
+                  cachedMethod = cachedInstance[methodName];
+                }
+                return cachedMethod!.call(cachedInstance, convertedRoot);
+              }
+            : undefined;
           return attachMeta(
             (root, args, context, info) => {
               if (cachedInstance === undefined) {
@@ -117,6 +132,46 @@ export function createHandlerResolver(
               hasMiddlewares: false,
               needsInfo: invoker.needsInfo,
               needsArgs: invoker.needsArgs,
+              rootTarget: invoker.rootTarget,
+              rootConverter: invoker.rootConverter,
+              directRootInvoke,
+            },
+          );
+        }
+
+        if (invoker.syncTwoExtractors !== undefined) {
+          const [e0, e1] = invoker.syncTwoExtractors;
+          const directRootArgInvoke =
+            invoker.directRootSimpleArgName !== undefined
+              ? (convertedRoot: any, argValue: any) => {
+                  if (cachedInstance === undefined) {
+                    cachedInstance = container.getDefaultInstance(target);
+                    cachedMethod = cachedInstance[methodName];
+                  }
+                  return cachedMethod!.call(cachedInstance, convertedRoot, argValue);
+                }
+              : undefined;
+          return attachMeta(
+            (root, args, context, info) => {
+              if (cachedInstance === undefined) {
+                cachedInstance = container.getDefaultInstance(target);
+                cachedMethod = cachedInstance[methodName];
+              }
+              return cachedMethod!.call(
+                cachedInstance,
+                e0(root, args, context, info, undefined),
+                e1(root, args, context, info, undefined),
+              );
+            },
+            {
+              kind: "handler",
+              hasMiddlewares: false,
+              needsInfo: invoker.needsInfo,
+              needsArgs: invoker.needsArgs,
+              rootTarget: invoker.rootTarget,
+              rootConverter: invoker.rootConverter,
+              directRootArgInvoke,
+              directArgName: invoker.directRootSimpleArgName,
             },
           );
         }
@@ -134,6 +189,8 @@ export function createHandlerResolver(
             hasMiddlewares: false,
             needsInfo: invoker.needsInfo,
             needsArgs: invoker.needsArgs,
+            rootTarget: invoker.rootTarget,
+            rootConverter: invoker.rootConverter,
           },
         );
       }
@@ -292,9 +349,13 @@ export function createAdvancedFieldResolver(
     if (middlewareChain === undefined) {
       return attachMeta(root => convertRoot(root)[methodName], {
         kind: "internal",
+        fieldName: methodName,
+        isGetter: true,
         hasMiddlewares: false,
         needsInfo: false,
         needsArgs: false,
+        rootTarget: targetType,
+        rootConverter: convertRoot,
       });
     }
 
@@ -325,6 +386,19 @@ export function createAdvancedFieldResolver(
 
   if (middlewareChain === undefined) {
     if (!needsResolverData) {
+      const canShareConvertedRoot =
+        !invoker.hasOtherRootUsage &&
+        (invoker.rootTarget === undefined || invoker.rootTarget === targetType);
+      const directRootInvoke =
+        invoker.paramCount === 0
+          ? (targetInstance: any) => {
+              const handlerOrGetterValue = targetInstance[methodName];
+              if (typeof handlerOrGetterValue !== "function") {
+                return handlerOrGetterValue;
+              }
+              return handlerOrGetterValue.call(targetInstance);
+            }
+          : undefined;
       return attachMeta(
         (root, args, context, info) => {
           const targetInstance: any = convertRoot(root);
@@ -339,6 +413,9 @@ export function createAdvancedFieldResolver(
           hasMiddlewares: false,
           needsInfo: invoker.needsInfo,
           needsArgs: invoker.needsArgs,
+          rootTarget: canShareConvertedRoot ? targetType : undefined,
+          rootConverter: canShareConvertedRoot ? convertRoot : undefined,
+          directRootInvoke,
         },
       );
     }

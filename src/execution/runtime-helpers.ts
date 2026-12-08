@@ -23,13 +23,208 @@ import { isPromiseLike } from "@/utils/isPromiseLike";
 
 export const NON_NULL_ERR = Symbol("TypeGraphQLNonNullError");
 
+export const DEFER_BATCH = 1;
+
+export type BatchHandler = (
+  batch: AsyncBatch,
+  target: any,
+  value: any,
+  rejected: boolean,
+  savedIdx: ListIdxArg,
+) => void;
+
+export class AsyncBatch {
+  promises: any[] = [];
+
+  targets: any[] = [];
+
+  handlers: BatchHandler[] = [];
+
+  indices: ListIdxArg[] = [];
+
+  linkChild: any[] = [];
+
+  linkParent: any[] = [];
+
+  linkKey: Array<string | number> = [];
+
+  linkNonNull: boolean[] = [];
+
+  private linkMap: Map<any, number> | null = null;
+
+  private linkIndexedCount = 0;
+
+  value: any = undefined;
+
+  rootOut: any = undefined;
+
+  rootFailed = false;
+
+  ctx: any;
+
+  rootVal: any;
+
+  vars: any;
+
+  errors: GraphQLError[];
+
+  constructor(ctx: any, rootVal: any, vars: any, errors: GraphQLError[]) {
+    this.ctx = ctx;
+    this.rootVal = rootVal;
+    this.vars = vars;
+    this.errors = errors;
+  }
+
+  push(promise: any, target: any, handler: BatchHandler, savedIdx: ListIdxArg): void {
+    this.promises.push(promise);
+    this.targets.push(target);
+    this.handlers.push(handler);
+    this.indices.push(savedIdx);
+  }
+
+  link(child: any, parent: any, key: string | number, isNonNull: boolean): void {
+    this.linkChild.push(child);
+    this.linkParent.push(parent);
+    this.linkKey.push(key);
+    this.linkNonNull.push(isNonNull);
+  }
+
+  fail(node: any): void {
+    if (this.linkMap === null) {
+      this.linkMap = new Map();
+    }
+    const totalLinks = this.linkChild.length;
+    while (this.linkIndexedCount < totalLinks) {
+      this.linkMap.set(this.linkChild[this.linkIndexedCount], this.linkIndexedCount);
+      this.linkIndexedCount += 1;
+    }
+
+    let current = node;
+    while (current !== undefined) {
+      if (current === this.rootOut) {
+        this.rootFailed = true;
+        return;
+      }
+      const idx = this.linkMap.get(current);
+      if (idx === undefined) {
+        return;
+      }
+      const parent = this.linkParent[idx];
+      if (!this.linkNonNull[idx]) {
+        parent[this.linkKey[idx]] = null;
+        return;
+      }
+      current = parent;
+    }
+  }
+
+  async drain(rootOut: any): Promise<any> {
+    this.rootOut = rootOut;
+    while (this.promises.length > 0) {
+      const waveP = this.promises;
+      const waveT = this.targets;
+      const waveH = this.handlers;
+      const waveI = this.indices;
+      const len = waveP.length;
+      this.promises = [];
+      this.targets = [];
+      this.handlers = [];
+      this.indices = [];
+
+      if (len === 1) {
+        let val: any;
+        let rejected = false;
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          val = await waveP[0];
+        } catch (err) {
+          val = err;
+          rejected = true;
+        }
+        waveH[0](this, waveT[0], val, rejected, waveI[0]);
+      } else {
+        let resolved: any[] | undefined;
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          resolved = await Promise.all(waveP);
+        } catch {
+          // Error path only: settle in actual resolution/rejection order to match graphql-js error ordering
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise<void>(resolve => {
+            const state = { rem: len };
+            for (let k = 0; k < len; k += 1) {
+              const idx = k;
+              Promise.resolve(waveP[idx]).then(
+                v => {
+                  waveH[idx](this, waveT[idx], v, false, waveI[idx]);
+                  state.rem -= 1;
+                  if (state.rem === 0) {
+                    resolve();
+                  }
+                },
+                err => {
+                  waveH[idx](this, waveT[idx], err, true, waveI[idx]);
+                  state.rem -= 1;
+                  if (state.rem === 0) {
+                    resolve();
+                  }
+                },
+              );
+            }
+          });
+        }
+        if (resolved !== undefined) {
+          for (let k = 0; k < len; k += 1) {
+            waveH[k](this, waveT[k], resolved[k], false, waveI[k]);
+          }
+        }
+      }
+    }
+    return this.rootFailed ? NON_NULL_ERR : rootOut;
+  }
+}
+
+export function handleListItemNonNull(
+  batch: AsyncBatch,
+  target: any,
+  value: any,
+  _rejected: boolean,
+  idx: ListIdxArg,
+): void {
+  if (value === NON_NULL_ERR) {
+    batch.fail(target);
+  } else {
+    // eslint-disable-next-line no-param-reassign
+    target[idx as number] = value;
+  }
+}
+
+export function handleListItemNullable(
+  _batch: AsyncBatch,
+  target: any,
+  value: any,
+  _rejected: boolean,
+  idx: ListIdxArg,
+): void {
+  // eslint-disable-next-line no-param-reassign
+  target[idx as number] = value === NON_NULL_ERR ? null : value;
+}
+
 export const EMPTY_ARGS: Record<string, any> = Object.freeze(Object.create(null));
+
+export type ListIdxArg = number | number[] | null;
 
 export interface PathSpec {
   keys: Array<string | null>;
   types: Array<string | undefined>;
   staticPathArray: ReadonlyArray<string | number> | null;
   staticResponsePath: ResponsePath | null;
+  prefixResponsePath: ResponsePath | undefined;
+  singleListTailLen: number;
+  tailKey0: string | undefined;
+  tailType0: string | undefined;
+  tailKey1: string | undefined;
+  tailType1: string | undefined;
 }
 
 export interface InfoTemplate {
@@ -49,7 +244,8 @@ export type ObjectExecFn = (
   rootVal: any,
   vars: any,
   errors: GraphQLError[],
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
+  batch?: any,
 ) => any;
 
 export type ListExecFn = (
@@ -59,6 +255,7 @@ export type ListExecFn = (
   vars: any,
   errors: GraphQLError[],
   listIdx: number[],
+  batch?: any,
 ) => any;
 
 export interface SerialFieldEntry {
@@ -68,15 +265,54 @@ export interface SerialFieldEntry {
   exec: ObjectExecFn;
 }
 
-export function buildPathArray(
-  pathSpec: PathSpec,
-  listIdx: number[] | null,
-): Array<string | number> {
+function noop() {
+  // empty rejection suppressor
+}
+
+export function suppressRejections(values: any[]): void {
+  for (const val of values) {
+    if (isPromiseLike(val)) {
+      val.then(noop, noop);
+    }
+  }
+}
+
+export function snapshotListIdx(listIdx: ListIdxArg, listDepth: number): ListIdxArg {
+  if (listDepth === 0 || listIdx === null) {
+    return null;
+  }
+  if (typeof listIdx === "number") {
+    return listIdx;
+  }
+  if (listDepth === 1) {
+    return listIdx[0];
+  }
+  return listIdx.slice(0, listDepth);
+}
+
+export function toMutableListIdx(listIdx: ListIdxArg): number[] {
+  if (listIdx === null) {
+    return [];
+  }
+  if (typeof listIdx === "number") {
+    return [listIdx];
+  }
+  return listIdx;
+}
+
+export function buildPathArray(pathSpec: PathSpec, listIdx: ListIdxArg): Array<string | number> {
   if (pathSpec.staticPathArray !== null) {
     return pathSpec.staticPathArray as Array<string | number>;
   }
   const { keys } = pathSpec;
   const out = new Array<string | number>(keys.length);
+  if (typeof listIdx === "number") {
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      out[i] = k === null ? listIdx : k;
+    }
+    return out;
+  }
   let li = 0;
   for (let i = 0; i < keys.length; i += 1) {
     const k = keys[i];
@@ -92,13 +328,45 @@ export function buildPathArray(
 
 export function buildResponsePath(
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
 ): ResponsePath | undefined {
   if (pathSpec.staticResponsePath !== null) {
     return pathSpec.staticResponsePath;
   }
+  const { singleListTailLen } = pathSpec;
+  if (singleListTailLen >= 0) {
+    const idx = typeof listIdx === "number" ? listIdx : listIdx![0];
+    const idxNode: ResponsePath = {
+      prev: pathSpec.prefixResponsePath,
+      key: idx,
+      typename: undefined,
+    };
+    if (singleListTailLen === 0) {
+      return idxNode;
+    }
+    if (singleListTailLen === 1) {
+      return { prev: idxNode, key: pathSpec.tailKey0!, typename: pathSpec.tailType0 };
+    }
+    if (singleListTailLen === 2) {
+      return {
+        prev: { prev: idxNode, key: pathSpec.tailKey0!, typename: pathSpec.tailType0 },
+        key: pathSpec.tailKey1!,
+        typename: pathSpec.tailType1,
+      };
+    }
+  }
   const { keys, types } = pathSpec;
   let prev: ResponsePath | undefined;
+  if (typeof listIdx === "number") {
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      prev =
+        k === null
+          ? { prev, key: listIdx, typename: undefined }
+          : { prev, key: k, typename: types[i] };
+    }
+    return prev;
+  }
   let li = 0;
   for (let i = 0; i < keys.length; i += 1) {
     const k = keys[i];
@@ -116,7 +384,7 @@ export function buildInfo(
   tpl: InfoTemplate,
   rootValue: unknown,
   variableValues: Record<string, unknown>,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
 ) {
   return {
     fieldName: tpl.fieldName,
@@ -136,7 +404,7 @@ export function recordError(
   rawError: unknown,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   errors: GraphQLError[],
   isNonNull: boolean,
 ): any {
@@ -149,7 +417,7 @@ export function recordNonNullError(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   errors: GraphQLError[],
 ): typeof NON_NULL_ERR {
   const err = new GraphQLError(
@@ -159,7 +427,7 @@ export function recordNonNullError(
   return NON_NULL_ERR;
 }
 
-function completeScalarSync(
+export function completeScalarSync(
   scalarType: GraphQLScalarType,
   val: any,
   isNonNull: boolean,
@@ -167,7 +435,7 @@ function completeScalarSync(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   errors: GraphQLError[],
 ): any {
   if (val instanceof Error) {
@@ -201,7 +469,7 @@ export function completeScalarSlow(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   errors: GraphQLError[],
   isDefaultResolver: boolean,
   src: any,
@@ -210,6 +478,7 @@ export function completeScalarSlow(
   infoTpl: InfoTemplate | null,
   rootVal: any,
   vars: any,
+  listDepth: number,
 ): any {
   let val = rawVal;
   if (isDefaultResolver && typeof val === "function") {
@@ -223,7 +492,7 @@ export function completeScalarSlow(
 
   if (isPromiseLike(val)) {
     const savedListIdx =
-      listIdx !== null && pathSpec.staticPathArray === null ? listIdx.slice() : null;
+      pathSpec.staticPathArray === null ? snapshotListIdx(listIdx, listDepth) : null;
     return val.then(
       resolved =>
         completeScalarSync(
@@ -254,7 +523,7 @@ export function completeScalarSlow(
   );
 }
 
-function completeEnumSync(
+export function completeEnumSync(
   enumType: GraphQLEnumType,
   enumValueMap: Map<unknown, string>,
   val: any,
@@ -263,7 +532,7 @@ function completeEnumSync(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   errors: GraphQLError[],
 ): any {
   if (val instanceof Error) {
@@ -295,7 +564,7 @@ export function completeEnumSlow(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   errors: GraphQLError[],
   isDefaultResolver: boolean,
   src: any,
@@ -304,6 +573,7 @@ export function completeEnumSlow(
   infoTpl: InfoTemplate | null,
   rootVal: any,
   vars: any,
+  listDepth: number,
 ): any {
   let val = rawVal;
   if (isDefaultResolver && typeof val === "function") {
@@ -317,7 +587,7 @@ export function completeEnumSlow(
 
   if (isPromiseLike(val)) {
     const savedListIdx =
-      listIdx !== null && pathSpec.staticPathArray === null ? listIdx.slice() : null;
+      pathSpec.staticPathArray === null ? snapshotListIdx(listIdx, listDepth) : null;
     return val.then(
       resolved =>
         completeEnumSync(
@@ -358,9 +628,9 @@ function runObjectExec(
   rootVal: any,
   vars: any,
   errors: GraphQLError[],
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
 ): any {
-  const result = execObjFn(val, ctx, rootVal, vars, errors, listIdx);
+  const result = execObjFn(val, ctx, rootVal, vars, errors, listIdx, undefined);
   if (result === NON_NULL_ERR) {
     return isNonNull ? NON_NULL_ERR : null;
   }
@@ -370,7 +640,7 @@ function runObjectExec(
   return result;
 }
 
-function completeObjectSync(
+export function completeObjectSync(
   objectType: GraphQLObjectType,
   execObjFn: ObjectExecFn,
   val: any,
@@ -379,12 +649,13 @@ function completeObjectSync(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   ctx: any,
   rootVal: any,
   vars: any,
   errors: GraphQLError[],
   infoTpl: InfoTemplate | null,
+  listDepth: number,
 ): any {
   if (val instanceof Error) {
     return recordError(val, fieldNodes, pathSpec, listIdx, errors, isNonNull);
@@ -406,7 +677,7 @@ function completeObjectSync(
     }
     if (isPromiseLike(isTypeOfResult)) {
       const savedListIdx =
-        listIdx !== null && pathSpec.staticPathArray === null ? listIdx.slice() : null;
+        pathSpec.staticPathArray === null ? snapshotListIdx(listIdx, listDepth) : null;
       return isTypeOfResult.then(
         ok => {
           if (!ok) {
@@ -450,7 +721,7 @@ export function completeObjectSlow(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   ctx: any,
   rootVal: any,
   vars: any,
@@ -459,6 +730,7 @@ export function completeObjectSlow(
   src: any,
   args: any,
   infoTpl: InfoTemplate | null,
+  listDepth: number,
 ): any {
   let val = rawVal;
   if (isDefaultResolver && typeof val === "function") {
@@ -472,7 +744,7 @@ export function completeObjectSlow(
 
   if (isPromiseLike(val)) {
     const savedListIdx =
-      listIdx !== null && pathSpec.staticPathArray === null ? listIdx.slice() : null;
+      pathSpec.staticPathArray === null ? snapshotListIdx(listIdx, listDepth) : null;
     return val.then(
       resolved =>
         completeObjectSync(
@@ -490,6 +762,7 @@ export function completeObjectSlow(
           vars,
           errors,
           infoTpl,
+          listDepth,
         ),
       err => recordError(err, fieldNodes, pathSpec, savedListIdx, errors, isNonNull),
     );
@@ -510,6 +783,7 @@ export function completeObjectSlow(
     vars,
     errors,
     infoTpl,
+    listDepth,
   );
 }
 
@@ -521,7 +795,7 @@ function finishAbstractTypeName(
   isNonNull: boolean,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   ctx: any,
   rootVal: any,
   vars: any,
@@ -565,12 +839,13 @@ function completeAbstractSync(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   ctx: any,
   rootVal: any,
   vars: any,
   errors: GraphQLError[],
   infoTpl: InfoTemplate,
+  listDepth: number,
 ): any {
   if (val instanceof Error) {
     return recordError(val, fieldNodes, pathSpec, listIdx, errors, isNonNull);
@@ -601,7 +876,7 @@ function completeAbstractSync(
 
   if (isPromiseLike(resolvedType)) {
     const savedListIdx =
-      listIdx !== null && pathSpec.staticPathArray === null ? listIdx.slice() : null;
+      pathSpec.staticPathArray === null ? snapshotListIdx(listIdx, listDepth) : null;
     return resolvedType.then(
       typeName =>
         finishAbstractTypeName(
@@ -649,7 +924,7 @@ export function completeAbstract(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   ctx: any,
   rootVal: any,
   vars: any,
@@ -658,6 +933,7 @@ export function completeAbstract(
   src: any,
   args: any,
   infoTpl: InfoTemplate,
+  listDepth: number,
 ): any {
   let val = rawVal;
   if (isDefaultResolver && typeof val === "function") {
@@ -671,7 +947,7 @@ export function completeAbstract(
 
   if (isPromiseLike(val)) {
     const savedListIdx =
-      listIdx !== null && pathSpec.staticPathArray === null ? listIdx.slice() : null;
+      pathSpec.staticPathArray === null ? snapshotListIdx(listIdx, listDepth) : null;
     return val.then(
       resolved =>
         completeAbstractSync(
@@ -689,6 +965,7 @@ export function completeAbstract(
           vars,
           errors,
           infoTpl,
+          listDepth,
         ),
       err => recordError(err, fieldNodes, pathSpec, savedListIdx, errors, isNonNull),
     );
@@ -709,10 +986,11 @@ export function completeAbstract(
     vars,
     errors,
     infoTpl,
+    listDepth,
   );
 }
 
-function completeListSync(
+export function completeListSync(
   execListItems: ListExecFn,
   val: any,
   isNonNull: boolean,
@@ -720,7 +998,7 @@ function completeListSync(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   ctx: any,
   rootVal: any,
   vars: any,
@@ -758,7 +1036,7 @@ function completeListSync(
     );
   }
 
-  const res = execListItems(items, ctx, rootVal, vars, errors, listIdx ?? []);
+  const res = execListItems(items, ctx, rootVal, vars, errors, toMutableListIdx(listIdx));
   if (res === NON_NULL_ERR) {
     return isNonNull ? NON_NULL_ERR : null;
   }
@@ -776,7 +1054,7 @@ export function completeListSlow(
   fieldName: string,
   fieldNodes: readonly FieldNode[],
   pathSpec: PathSpec,
-  listIdx: number[] | null,
+  listIdx: ListIdxArg,
   ctx: any,
   rootVal: any,
   vars: any,
@@ -785,6 +1063,7 @@ export function completeListSlow(
   src: any,
   args: any,
   infoTpl: InfoTemplate | null,
+  listDepth: number,
 ): any {
   let val = rawVal;
   if (isDefaultResolver && typeof val === "function") {
@@ -798,7 +1077,7 @@ export function completeListSlow(
 
   if (isPromiseLike(val)) {
     const savedListIdx =
-      listIdx !== null && pathSpec.staticPathArray === null ? listIdx.slice() : null;
+      pathSpec.staticPathArray === null ? snapshotListIdx(listIdx, listDepth) : null;
     return val.then(
       resolved =>
         completeListSync(
@@ -835,64 +1114,66 @@ export function completeListSlow(
   );
 }
 
-export function finalizeAsyncObject(
-  keys: readonly string[],
-  values: any[],
-  nonNulls: readonly boolean[],
-): Promise<any> {
-  const len = values.length;
-  return Promise.all(values).then(resolved => {
-    const out: Record<string, any> = {};
-    for (let i = 0; i < len; i += 1) {
-      const v = resolved[i];
-      if (v === NON_NULL_ERR) {
-        if (nonNulls[i]) {
-          return NON_NULL_ERR;
-        }
-        out[keys[i]] = null;
-      } else {
-        out[keys[i]] = v;
-      }
-    }
-    return out;
-  });
-}
-
 export function finalizeAsyncDynamicObject(
   keys: string[],
   values: any[],
   nonNulls: boolean[],
 ): Promise<any> {
-  const len = values.length;
-  return Promise.all(values).then(resolved => {
+  return new Promise(resolve => {
     const out: Record<string, any> = {};
+    const len = values.length;
+    const state = { remaining: 0, failed: false };
+
     for (let i = 0; i < len; i += 1) {
-      const v = resolved[i];
-      if (v === NON_NULL_ERR) {
-        if (nonNulls[i]) {
-          return NON_NULL_ERR;
-        }
-        out[keys[i]] = null;
+      const v = values[i];
+      if (isPromiseLike(v)) {
+        state.remaining += 1;
+        const key = keys[i];
+        const isNN = nonNulls[i];
+        v.then(resolved => {
+          if (resolved === NON_NULL_ERR) {
+            if (isNN) {
+              state.failed = true;
+            } else {
+              out[key] = null;
+            }
+          } else {
+            out[key] = resolved;
+          }
+          state.remaining -= 1;
+          if (state.remaining === 0) {
+            resolve(state.failed ? NON_NULL_ERR : out);
+          }
+        });
       } else {
         out[keys[i]] = v;
       }
     }
-    return out;
+
+    if (state.remaining === 0) {
+      resolve(out);
+    }
   });
 }
 
 export function finalizeAsyncList(arr: any[], itemNonNull: boolean): Promise<any> {
   return Promise.all(arr).then(resolved => {
-    const out = resolved;
-    for (let i = 0; i < out.length; i += 1) {
-      if (out[i] === NON_NULL_ERR) {
-        if (itemNonNull) {
+    const len = resolved.length;
+    if (itemNonNull) {
+      for (let i = 0; i < len; i += 1) {
+        if (resolved[i] === NON_NULL_ERR) {
           return NON_NULL_ERR;
         }
-        out[i] = null;
+      }
+      return resolved;
+    }
+    for (let i = 0; i < len; i += 1) {
+      if (resolved[i] === NON_NULL_ERR) {
+        // eslint-disable-next-line no-param-reassign
+        resolved[i] = null;
       }
     }
-    return out;
+    return resolved;
   });
 }
 
@@ -961,16 +1242,26 @@ export function coerceVariables(
 export const runtimeHelpers = {
   NON_NULL_ERR,
   EMPTY_ARGS,
+  DEFER_BATCH,
+  AsyncBatch,
+  handleListItemNonNull,
+  handleListItemNullable,
   isPromise: isPromiseLike,
+  snapshotListIdx,
+  toMutableListIdx,
+  suppressRejections,
   buildInfo,
   recordError,
   recordNonNullError,
+  completeScalarSync,
   completeScalarSlow,
+  completeEnumSync,
   completeEnumSlow,
+  completeObjectSync,
   completeObjectSlow,
   completeAbstract,
+  completeListSync,
   completeListSlow,
-  finalizeAsyncObject,
   finalizeAsyncDynamicObject,
   finalizeAsyncList,
   executeSerialFields,

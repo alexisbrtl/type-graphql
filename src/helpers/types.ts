@@ -123,6 +123,9 @@ export function compileTargetConverter(Target: Function): (data: any) => any {
         return data;
       }
       const { constructor } = data;
+      if (constructor === Object) {
+        return Object.assign(new (Target as new () => Record<string, unknown>)(), data);
+      }
       if (
         constructor === String ||
         constructor === Boolean ||
@@ -142,12 +145,13 @@ export function compileTargetConverter(Target: Function): (data: any) => any {
     }
     const { constructor } = data;
     if (
-      constructor === String ||
-      constructor === Boolean ||
-      constructor === Number ||
-      constructor === Date ||
-      constructor === Array ||
-      constructor === Promise
+      constructor !== Object &&
+      (constructor === String ||
+        constructor === Boolean ||
+        constructor === Number ||
+        constructor === Date ||
+        constructor === Array ||
+        constructor === Promise)
     ) {
       return data;
     }

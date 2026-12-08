@@ -13,25 +13,28 @@ import {
   validateSchema,
 } from "graphql";
 import { type MaybePromise } from "@/typings";
-import { isPromiseLike } from "@/utils/isPromiseLike";
 import {
   type CompiledQuery,
   type CompiledQueryError,
+  EXECUTE_POSITIONAL,
+  EXECUTE_SYNC_POSITIONAL,
   compileQuery,
   isCompiledQuery,
 } from "./compiler";
 
-const DEFAULT_OP_KEY = "";
 const MAX_SOURCE_CACHE_ENTRIES = 1000;
+const LRU_REFRESH_THRESHOLD = MAX_SOURCE_CACHE_ENTRIES / 2;
 
 type CompiledCacheEntry = CompiledQuery | CompiledQueryError;
 
-// WeakMap<GraphQLSchema, WeakMap<DocumentNode, Map<string, CompiledCacheEntry>>>
+interface DocCacheEntry {
+  defaultOp?: CompiledCacheEntry;
+  namedOps?: Map<string, CompiledCacheEntry>;
+}
+
+// WeakMap<GraphQLSchema, WeakMap<DocumentNode, DocCacheEntry>>
 // Automatically garbage-collected when schema or document is no longer referenced.
-const documentCache = new WeakMap<
-  GraphQLSchema,
-  WeakMap<DocumentNode, Map<string, CompiledCacheEntry>>
->();
+const documentCache = new WeakMap<GraphQLSchema, WeakMap<DocumentNode, DocCacheEntry>>();
 
 // Bounded per-schema LRU cache for `graphql()` / `graphqlSync()` string sources.
 // Stores validated + compiled operation (or validation/syntax errors).
@@ -53,17 +56,31 @@ function getOrCompileDocument(
     documentCache.set(schema, schemaDocMap);
   }
 
-  let opMap = schemaDocMap.get(document);
-  if (opMap === undefined) {
-    opMap = new Map();
-    schemaDocMap.set(document, opMap);
+  let docEntry = schemaDocMap.get(document);
+  if (docEntry === undefined) {
+    docEntry = {};
+    schemaDocMap.set(document, docEntry);
   }
 
-  const opKey = operationName ?? DEFAULT_OP_KEY;
-  let cached = opMap.get(opKey);
+  if (operationName == null || operationName === "") {
+    let cached = docEntry.defaultOp;
+    if (cached === undefined) {
+      cached = compileQuery(schema, document, operationName);
+      docEntry.defaultOp = cached;
+    }
+    return cached;
+  }
+
+  let { namedOps } = docEntry;
+  if (namedOps === undefined) {
+    namedOps = new Map();
+    docEntry.namedOps = namedOps;
+  }
+
+  let cached = namedOps.get(operationName);
   if (cached === undefined) {
     cached = compileQuery(schema, document, operationName);
-    opMap.set(opKey, cached);
+    namedOps.set(operationName, cached);
   }
 
   return cached;
@@ -85,9 +102,11 @@ function getOrCompileSource(
 
   const cached = schemaSourceMap.get(cacheKey);
   if (cached !== undefined) {
-    // Refresh LRU recency
-    schemaSourceMap.delete(cacheKey);
-    schemaSourceMap.set(cacheKey, cached);
+    if (schemaSourceMap.size >= LRU_REFRESH_THRESHOLD) {
+      // Refresh LRU recency only once the cache starts filling up
+      schemaSourceMap.delete(cacheKey);
+      schemaSourceMap.set(cacheKey, cached);
+    }
     return cached;
   }
 
@@ -129,6 +148,28 @@ function getOrCompileSource(
 }
 
 /**
+ * Internal zero-allocation entry point used by `execute()` and `createApolloServerPlugin()`.
+ */
+export function executeCompiledDirect(
+  schema: GraphQLSchema,
+  document: DocumentNode,
+  rootValue: unknown,
+  contextValue: unknown,
+  variableValues: Record<string, unknown> | null | undefined,
+  operationName: string | null | undefined,
+): MaybePromise<ExecutionResult> {
+  const compiled = getOrCompileDocument(schema, document, operationName);
+  const posFn = (compiled as CompiledQuery)[EXECUTE_POSITIONAL];
+  if (posFn !== undefined) {
+    return posFn(rootValue, contextValue, variableValues);
+  }
+  if (!isCompiledQuery(compiled)) {
+    return { errors: compiled.errors };
+  }
+  return compiled.execute({ rootValue, contextValue, variableValues });
+}
+
+/**
  * Drop-in, high-performance replacement for `graphql`'s `execute()`.
  * Compiles and caches the GraphQL query plan per `(schema, document, operationName)`
  * and leverages TypeGraphQL's compiled resolver metadata to eliminate per-field overhead.
@@ -138,16 +179,14 @@ export function execute(args: ExecutionArgs): MaybePromise<ExecutionResult> {
     return graphqlJsExecute(args);
   }
 
-  const compiled = getOrCompileDocument(args.schema, args.document, args.operationName);
-  if (!isCompiledQuery(compiled)) {
-    return { errors: compiled.errors };
-  }
-
-  return compiled.execute({
-    rootValue: args.rootValue,
-    contextValue: args.contextValue,
-    variableValues: args.variableValues as Record<string, unknown> | null | undefined,
-  });
+  return executeCompiledDirect(
+    args.schema,
+    args.document,
+    args.rootValue,
+    args.contextValue,
+    args.variableValues as Record<string, unknown> | null | undefined,
+    args.operationName,
+  );
 }
 
 /**
@@ -159,6 +198,14 @@ export function executeSync(args: ExecutionArgs): ExecutionResult {
   }
 
   const compiled = getOrCompileDocument(args.schema, args.document, args.operationName);
+  const syncPosFn = (compiled as CompiledQuery)[EXECUTE_SYNC_POSITIONAL];
+  if (syncPosFn !== undefined) {
+    return syncPosFn(
+      args.rootValue,
+      args.contextValue,
+      args.variableValues as Record<string, unknown> | null | undefined,
+    );
+  }
   if (!isCompiledQuery(compiled)) {
     return { errors: compiled.errors };
   }
@@ -209,13 +256,22 @@ export function graphql(args: GraphQLArgs): Promise<ExecutionResult> {
     return Promise.resolve({ errors: entry.errors });
   }
 
-  const result = entry.compiled!.execute({
-    rootValue: args.rootValue,
-    contextValue: args.contextValue,
-    variableValues: args.variableValues as Record<string, unknown> | null | undefined,
-  });
+  const compiled = entry.compiled!;
+  const posFn = compiled[EXECUTE_POSITIONAL];
+  const result =
+    posFn !== undefined
+      ? posFn(
+          args.rootValue,
+          args.contextValue,
+          args.variableValues as Record<string, unknown> | null | undefined,
+        )
+      : compiled.execute({
+          rootValue: args.rootValue,
+          contextValue: args.contextValue,
+          variableValues: args.variableValues as Record<string, unknown> | null | undefined,
+        });
 
-  return isPromiseLike(result) ? Promise.resolve(result) : Promise.resolve(result);
+  return result instanceof Promise ? result : Promise.resolve(result);
 }
 
 /**
@@ -251,7 +307,17 @@ export function graphqlSync(args: GraphQLArgs): ExecutionResult {
     return { errors: entry.errors };
   }
 
-  return entry.compiled!.executeSync({
+  const compiled = entry.compiled!;
+  const syncPosFn = compiled[EXECUTE_SYNC_POSITIONAL];
+  if (syncPosFn !== undefined) {
+    return syncPosFn(
+      args.rootValue,
+      args.contextValue,
+      args.variableValues as Record<string, unknown> | null | undefined,
+    );
+  }
+
+  return compiled.executeSync({
     rootValue: args.rootValue,
     contextValue: args.contextValue,
     variableValues: args.variableValues as Record<string, unknown> | null | undefined,
