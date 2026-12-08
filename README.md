@@ -125,6 +125,30 @@ Tools like [GraphQL Code Generator](https://github.com/dotansimha/graphql-code-g
 
 **TypeGraphQL** comes to address these issues, based on experience from a few years of developing GraphQL APIs in TypeScript. The main idea is to have only one source of truth by defining the schema using classes and some help from decorators. Additional features like dependency injection, validation and auth guards help with common tasks that normally we would have to handle ourselves.
 
+## Compiled Execution Engine & Apollo Server Plugin (v3.0)
+
+TypeGraphQL `v3.0` adds an opt-in native compiled query execution engine alongside automatic resolver, middleware, and container optimizations — delivering **10x–200x+** faster execution (up to **109x** on Apollo Server 5 async list queries) with zero resolver changes.
+
+### Apollo Server 4 & 5
+
+```ts
+import { ApolloServer } from "@apollo/server";
+import { buildSchema, createApolloServerPlugin } from "type-graphql";
+
+const server = new ApolloServer({
+  schema: await buildSchema({ resolvers: [RecipeResolver] }),
+  plugins: [createApolloServerPlugin()],
+});
+```
+
+### Direct `graphql-js` drop-in
+
+```ts
+import { execute, graphql } from "type-graphql";
+```
+
+Read the [v3.0 Migration Guide](./docs/migration-guide-v3.md) and [Performance docs](./docs/performance.md) for Apollo Server plugin options (`formatError`, `onErrors`, `rootValue`), benchmarks, and trade-offs.
+
 ## Documentation
 
 The documentation, installation guide, and detailed description of the API and all of its features are [available on the website](https://typegraphql.com).

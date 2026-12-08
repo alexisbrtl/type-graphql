@@ -6,7 +6,50 @@ title: Performance
 
 While this enable easy and convenient development, it's sometimes a tradeoff in a performance.
 
-## Benchmarks
+## Compiled Query Execution Engine & Apollo Server Plugin (v3.0+)
+
+Starting with `v3.0`, TypeGraphQL ships two layers of execution optimizations:
+
+1. **Automatic runtime optimizations (Layer 1)** — Pre-compiled sync-first middleware/auth chains, pre-compiled parameter extractors and `@InputType`/`@ArgsType` converters, O(1) container lookups, and O(1) union/interface `resolveType` dispatch. Active automatically for all users.
+2. **Opt-in compiled query execution engine (Layer 2)** — JIT-compiles GraphQL operations into specialized JS executors using TypeGraphQL's internal `ResolverExecutionPlan`, with `WeakMap`/LRU caching, JIT variable coercion, per-object `@Root()` deduplication, and hybrid wave-batched / eager concurrent async resolution.
+
+### Using with Apollo Server 4 & 5
+
+```ts
+import { ApolloServer } from "@apollo/server";
+import { buildSchema, createApolloServerPlugin } from "type-graphql";
+
+const schema = await buildSchema({ resolvers: [RecipeResolver] });
+
+const server = new ApolloServer({
+  schema,
+  plugins: [createApolloServerPlugin()],
+});
+```
+
+### Using directly with `graphql-js`
+
+```ts
+import { execute, executeSync, graphql, graphqlSync } from "type-graphql";
+
+const result = await execute({ schema, document, variableValues, contextValue });
+```
+
+See the [v3.0 Migration Guide](./migration-guide-v3.md) for Apollo Server plugin options (`formatError`, `onErrors`, `rootValue`, `includeStacktraceInErrorResponses`) and fallback details.
+
+### v3.0 Benchmarks (Node v22.23.5)
+
+| Scenario                               | Baseline (`graphql-js` / Apollo 5) | Compiled (`type-graphql` v3) |  Speedup   |
+| -------------------------------------- | :--------------------------------: | :--------------------------: | :--------: |
+| Apollo 5 async root list (5k items)    |             807.70 ms              |         **7.42 ms**          | **108.9x** |
+| Apollo 5 async field resolvers (2k)    |             449.66 ms              |         **20.26 ms**         | **22.2x**  |
+| Apollo 5 async + middleware list (2k)  |             246.10 ms              |         **12.91 ms**         | **19.1x**  |
+| `simple: nestedObject` (`graphql()`)   |            2,245.10 ms             |         **9.20 ms**          | **244.0x** |
+| `array/standard` (25k items x 50)      |            3,325.00 ms             |        **113.80 ms**         | **29.2x**  |
+| `array/with-global-middleware` (25k)   |            21,235.00 ms            |        **562.50 ms**         | **37.8x**  |
+| `auth`: class `authChecker` (5k items) |             867.40 ms              |         **10.20 ms**         | **85.0x**  |
+
+## Legacy Benchmarks (v1 / v2)
 
 To measure the overhead of the abstraction, a few demo examples were made to compare the usage of TypeGraphQL against the implementations using "bare metal" - raw `graphql-js` library. The benchmarks are located in a [folder on the GitHub repo](../benchmarks).
 
