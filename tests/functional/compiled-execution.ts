@@ -1073,4 +1073,372 @@ describe("Compiled query execution engine", () => {
     expect(res.actualExec).toEqual(res.expectedExec);
     expect(res.actualGql).toEqual(res.expectedGql);
   });
+
+  it("handles async object inside a list with a nested list field (depth-1 listIdx normalization)", async () => {
+    getMetadataStorage().clear();
+
+    @ObjectType()
+    class NestedProfile {
+      @Field(() => [String])
+      tags!: string[];
+
+      @Field(() => [String])
+      async asyncTags(): Promise<string[]> {
+        await Promise.resolve();
+        return this.tags.map(t => `${t}!`);
+      }
+    }
+
+    @ObjectType()
+    class ListUser {
+      @Field(() => Int)
+      id!: number;
+
+      @Field(() => NestedProfile)
+      profile!: NestedProfile;
+    }
+
+    @Resolver(() => ListUser)
+    class ListUserResolver {
+      @Query(() => [ListUser])
+      users(): any[] {
+        return [{ id: 1 }, { id: 2 }];
+      }
+
+      @FieldResolver(() => NestedProfile)
+      async profile(@Root() user: ListUser): Promise<any> {
+        await Promise.resolve();
+        return { tags: [`t${user.id}a`, `t${user.id}b`] };
+      }
+    }
+
+    const nestedSchema = await buildSchema({ resolvers: [ListUserResolver] });
+    const res = await compareWithReference(
+      nestedSchema,
+      `{ users { id profile { tags asyncTags } } }`,
+    );
+    expect(res.actualExec).toEqual(res.expectedExec);
+    expect(res.actualGql).toEqual(res.expectedGql);
+  });
+
+  it("falls back within compile budget on deeply nested multi-implementor abstract types (no OOM/hang)", async () => {
+    getMetadataStorage().clear();
+
+    @InterfaceType()
+    abstract class TreeNode {
+      @Field()
+      id!: string;
+
+      @Field(() => TreeNode, { nullable: true })
+      child?: TreeNode;
+    }
+
+    const implementations: Array<new () => any> = [];
+    for (let i = 0; i < 12; i += 1) {
+      @ObjectType(`TreeNodeImpl${i}`, { implements: TreeNode })
+      class TreeNodeImpl extends TreeNode {}
+      implementations.push(TreeNodeImpl);
+    }
+
+    @Resolver()
+    class TreeResolver {
+      @Query(() => TreeNode)
+      tree(): TreeNode {
+        const Node0 = implementations[0];
+        const root = new Node0();
+        root.id = "root";
+        const c1 = new Node0();
+        c1.id = "c1";
+        root.child = c1;
+        return root;
+      }
+    }
+
+    const treeSchema = await buildSchema({
+      resolvers: [TreeResolver],
+      orphanedTypes: implementations,
+    });
+    const query = `{ tree { id child { id child { id child { id child { id } } } } } }`;
+    const start = Date.now();
+    const res = await compareWithReference(treeSchema, query);
+    const elapsedMs = Date.now() - start;
+
+    expect(res.actualExec).toEqual(res.expectedExec);
+    expect(elapsedMs).toBeLessThan(2000);
+  });
+
+  it("supports @ObjectType classes whose constructor requires arguments during buildSchema and execution", async () => {
+    getMetadataStorage().clear();
+
+    @ObjectType()
+    class StrictConstructedType {
+      @Field()
+      name: string;
+
+      constructor(props: { name: string }) {
+        this.name = props.name;
+      }
+
+      @Field()
+      get upperName(): string {
+        return this.name.toUpperCase();
+      }
+    }
+
+    @Resolver(() => StrictConstructedType)
+    class StrictCtorResolver {
+      @Query(() => StrictConstructedType)
+      strictItem(): StrictConstructedType {
+        return new StrictConstructedType({ name: "alice" });
+      }
+
+      @FieldResolver(() => String)
+      label(@Root() item: StrictConstructedType): string {
+        return `label:${item.name}`;
+      }
+    }
+
+    const strictSchema = await buildSchema({ resolvers: [StrictCtorResolver] });
+    const res = await compareWithReference(strictSchema, `{ strictItem { name upperName label } }`);
+    expect(res.actualExec).toEqual(res.expectedExec);
+    expect(res.actualExec.data).toEqual({
+      strictItem: { name: "alice", upperName: "ALICE", label: "label:alice" },
+    });
+  });
+
+  it("isolates mutated literal array/object args across requests and enforces non-null args on defaulted nullable variables", async () => {
+    getMetadataStorage().clear();
+
+    @Resolver()
+    class ArgsSafetyResolver {
+      @Query(() => [String])
+      mutateIds(@Arg("ids", () => [String]) ids: string[]): string[] {
+        ids.push("mutated");
+        return ids;
+      }
+
+      @Query(() => Int)
+      requireNonNull(@Arg("a", () => Int) a: number): number {
+        return a;
+      }
+    }
+
+    const safetySchema = await buildSchema({ resolvers: [ArgsSafetyResolver] });
+    const mutDoc = parse(`{ mutateIds(ids: ["a"]) }`);
+
+    const r1 = await execute({ schema: safetySchema, document: mutDoc });
+    const r2 = await execute({ schema: safetySchema, document: mutDoc });
+    expect(r1.data).toEqual({ mutateIds: ["a", "mutated"] });
+    expect(r2.data).toEqual({ mutateIds: ["a", "mutated"] });
+
+    // Nullable variable with default ($v: Int = 5) passed explicit null into non-null Int! argument
+    const nullArgQuery = `query($v: Int = 5) { requireNonNull(a: $v) }`;
+    const resNull = await compareWithReference(safetySchema, nullArgQuery, {
+      variableValues: { v: null },
+    });
+    expect(resNull.actualExec).toEqual(resNull.expectedExec);
+    expect(resNull.actualExec.errors?.length).toBe(1);
+  });
+
+  it("preserves Promise contract for middleware next().then() and next().catch() on sync resolvers", async () => {
+    getMetadataStorage().clear();
+
+    const thenMw: MiddlewareFn = (_, next) => next().then(value => `wrapped:${String(value)}`);
+    const catchMw: MiddlewareFn = (_, next) =>
+      next().catch(err => `caught:${(err as Error).message}`);
+
+    @Resolver()
+    class PromiseNextResolver {
+      @Query(() => String)
+      @UseMiddleware(thenMw)
+      syncField(): string {
+        return "ok";
+      }
+
+      @Query(() => String)
+      @UseMiddleware(catchMw)
+      syncBoom(): string {
+        throw new Error("sync-fail");
+      }
+    }
+
+    const mwSchema = await buildSchema({ resolvers: [PromiseNextResolver] });
+    const res = await compareWithReference(mwSchema, `{ syncField syncBoom }`);
+    expect(res.actualExec).toEqual(res.expectedExec);
+    expect(res.actualExec.data).toEqual({
+      syncField: "wrapped:ok",
+      syncBoom: "caught:sync-fail",
+    });
+  });
+
+  it("executes independent async subtrees concurrently without serializing on slower siblings", async () => {
+    getMetadataStorage().clear();
+
+    const sleep = (ms: number) =>
+      new Promise<void>(resolve => {
+        setTimeout(resolve, ms);
+      });
+
+    @ObjectType()
+    class BranchA {
+      @Field(() => String)
+      async leaf(): Promise<string> {
+        await sleep(60);
+        return "from-a";
+      }
+    }
+
+    @Resolver()
+    class ConcurrentSubtreeResolver {
+      @Query(() => BranchA)
+      async a(): Promise<BranchA> {
+        await sleep(15);
+        return new BranchA();
+      }
+
+      @Query(() => String)
+      async b(): Promise<string> {
+        await sleep(60);
+        return "from-b";
+      }
+    }
+
+    const concSchema = await buildSchema({ resolvers: [ConcurrentSubtreeResolver] });
+    const doc = parse(`{ a { leaf } b }`);
+
+    // Warmup compilation
+    await execute({ schema: concSchema, document: doc });
+
+    const start = Date.now();
+    const res = await execute({ schema: concSchema, document: doc });
+    const elapsed = Date.now() - start;
+
+    expect(res.data).toEqual({ a: { leaf: "from-a" }, b: "from-b" });
+    // Serialized would take ~135ms+ (60 + 60 + 15); concurrent completes in ~75ms
+    expect(elapsed).toBeLessThan(120);
+  });
+
+  it("handles empty operationName cache isolation, __proto__ aliases, skipped duplicate alias ordering, and async graphql() errors", async () => {
+    getMetadataStorage().clear();
+
+    @Resolver()
+    class SpecCornerResolver {
+      @Query(() => String)
+      fast(): string {
+        return "fast";
+      }
+
+      @Query(() => String)
+      async slow(): Promise<string> {
+        await new Promise(resolve => {
+          setTimeout(resolve, 10);
+        });
+        return "slow";
+      }
+
+      @Query(() => String)
+      s(): string {
+        return "s";
+      }
+    }
+
+    const cornerSchema = await buildSchema({ resolvers: [SpecCornerResolver] });
+
+    // Empty operationName must not poison defaultOp cache for null operationName
+    const singleOpDoc = parse(`query { fast }`);
+    const emptyOpRes = await execute({
+      schema: cornerSchema,
+      document: singleOpDoc,
+      operationName: "",
+    });
+    expect(emptyOpRes.errors?.[0].message).toContain('Unknown operation named ""');
+    const nullOpRes = await execute({
+      schema: cornerSchema,
+      document: singleOpDoc,
+      operationName: null,
+    });
+    expect(nullOpRes.errors).toBeUndefined();
+    expect(nullOpRes.data).toEqual({ fast: "fast" });
+
+    // __proto__ alias preserved as own property (sync + async + dynamic directive)
+    const protoQuery = `query($inc: Boolean!) { __proto__: fast slowProto: slow @include(if: $inc) }`;
+    const protoRes = await compareWithReference(cornerSchema, protoQuery, {
+      variableValues: { inc: true },
+    });
+    expect(Object.prototype.hasOwnProperty.call(protoRes.actualExec.data, "__proto__")).toBe(true);
+    expect(protoRes.actualExec).toEqual(protoRes.expectedExec);
+
+    // Skipped duplicate alias preserves graphql-js field order
+    const orderQuery = `query($flag: Boolean!) { a: fast @include(if: $flag) s a: fast }`;
+    const orderRes = await compareWithReference(cornerSchema, orderQuery, {
+      variableValues: { flag: false },
+    });
+    expect(Object.keys(orderRes.actualExec.data!)).toEqual(
+      Object.keys(orderRes.expectedExec.data!),
+    );
+
+    // Dynamic directive async object preserves query field order
+    const dynOrderQuery = `query($inc: Boolean!) { first: slow @include(if: $inc) second: fast }`;
+    const dynOrderRes = await compareWithReference(cornerSchema, dynOrderQuery, {
+      variableValues: { inc: true },
+    });
+    expect(Object.keys(dynOrderRes.actualExec.data!)).toEqual(["first", "second"]);
+
+    // graphql() must return a rejected Promise rather than throwing synchronously
+    const invalidVarsPromise = graphql({
+      schema: cornerSchema,
+      source: `{ fast }`,
+      variableValues: "not-an-object" as any,
+    });
+    expect(invalidVarsPromise).toBeInstanceOf(Promise);
+    await expect(invalidVarsPromise).rejects.toThrow("Variables must be provided as an Object");
+  });
+
+  it("never hangs or leaks unhandled rejections when an AsyncBatch handler throws or a dynamic object promise rejects", async () => {
+    const { AsyncBatch, finalizeAsyncDynamicObject } = await import("@/execution/async-batch");
+
+    // 1. Multi-promise rejection wave where a handler throws synchronously
+    const batch = new AsyncBatch(undefined, undefined, {}, []);
+    const out: Record<string, any> = { a: null, b: null };
+    batch.push(
+      Promise.reject(new Error("boom-1")),
+      out,
+      () => {
+        throw new Error("handler-crash");
+      },
+      null,
+    );
+    batch.push(
+      Promise.resolve("ok"),
+      out,
+      (_b, target, val) => {
+        // eslint-disable-next-line no-param-reassign
+        target.b = val;
+      },
+      null,
+    );
+    await expect(batch.drain(out)).rejects.toThrow("handler-crash");
+
+    // 2. Concurrent branch wave where a handler throws synchronously
+    const branchBatch = new AsyncBatch(undefined, undefined, {}, []);
+    branchBatch.pushBranch(
+      Promise.resolve("a"),
+      out,
+      () => {
+        throw new Error("branch-handler-crash");
+      },
+      null,
+    );
+    branchBatch.push(Promise.resolve("b"), out, () => undefined, null);
+    await expect(branchBatch.drain(out)).rejects.toThrow("branch-handler-crash");
+
+    // 3. finalizeAsyncDynamicObject settles with rejection when a value promise rejects
+    await expect(
+      finalizeAsyncDynamicObject(
+        ["a", "b"],
+        [Promise.reject(new Error("dyn-reject")), "ok"],
+        [false, false],
+      ),
+    ).rejects.toThrow("dyn-reject");
+  });
 });

@@ -179,10 +179,7 @@ export function collectFields(
               hasConditionalSubSelectionMerge: false,
             });
           } else {
-            if (
-              selection.selectionSet &&
-              (existing.conditionGroups.length > 0 || combinedConditions.length > 0)
-            ) {
+            if (existing.conditionGroups.length > 0 || combinedConditions.length > 0) {
               const sameCondition =
                 existing.conditionGroups.length === 1 &&
                 combinedConditions.length > 0 &&
@@ -191,7 +188,9 @@ export function collectFields(
                 existing.hasConditionalSubSelectionMerge = true;
               }
             }
-            existing.fieldNodes.push(selection);
+            if (!existing.fieldNodes.includes(selection)) {
+              existing.fieldNodes.push(selection);
+            }
             if (combinedConditions.length === 0) {
               existing.conditionGroups = [];
             } else if (existing.conditionGroups.length > 0) {

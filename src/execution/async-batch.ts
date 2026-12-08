@@ -53,6 +53,20 @@ export function suppressRejections(values: any[]): void {
   }
 }
 
+export function setObjectProp(obj: Record<string, any>, key: string, value: any): void {
+  if (key === "__proto__") {
+    Object.defineProperty(obj, "__proto__", {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    // eslint-disable-next-line no-param-reassign
+    obj[key] = value;
+  }
+}
+
 export class AsyncBatch {
   promises: any[] = [];
 
@@ -61,6 +75,8 @@ export class AsyncBatch {
   handlers: BatchHandler[] = [];
 
   indices: ListIdxArg[] = [];
+
+  hasBranch = false;
 
   linkChild: any[] = [];
 
@@ -102,6 +118,14 @@ export class AsyncBatch {
     this.indices.push(savedIdx);
   }
 
+  pushBranch(promise: any, target: any, handler: BatchHandler, savedIdx: ListIdxArg): void {
+    this.hasBranch = true;
+    this.promises.push(promise);
+    this.targets.push(target);
+    this.handlers.push(handler);
+    this.indices.push(savedIdx);
+  }
+
   link(child: any, parent: any, key: string | number, isNonNull: boolean): void {
     this.linkChild.push(child);
     this.linkParent.push(parent);
@@ -131,11 +155,124 @@ export class AsyncBatch {
       }
       const parent = this.linkParent[idx];
       if (!this.linkNonNull[idx]) {
-        parent[this.linkKey[idx]] = null;
+        const key = this.linkKey[idx];
+        if (key === "__proto__") {
+          setObjectProp(parent, "__proto__", null);
+        } else {
+          parent[key] = null;
+        }
         return;
       }
       current = parent;
     }
+  }
+
+  private drainConcurrent(
+    initP: any[],
+    initT: any[],
+    initH: BatchHandler[],
+    initI: ListIdxArg[],
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const state = { pending: 0, failed: false };
+
+      const onFatal = (err: unknown) => {
+        if (!state.failed) {
+          state.failed = true;
+          suppressRejections(this.promises);
+          reject(err);
+        }
+      };
+
+      const finishOne = () => {
+        state.pending -= 1;
+        if (state.pending === 0 && !state.failed) {
+          resolve();
+        }
+      };
+
+      let schedule: (
+        waveP: any[],
+        waveT: any[],
+        waveH: BatchHandler[],
+        waveI: ListIdxArg[],
+        waveHasBranch: boolean,
+      ) => void;
+
+      const flushQueued = () => {
+        if (this.promises.length === 0 || state.failed) {
+          return;
+        }
+        const nextP = this.promises;
+        const nextT = this.targets;
+        const nextH = this.handlers;
+        const nextI = this.indices;
+        const nextHasBranch = this.hasBranch;
+        this.promises = [];
+        this.targets = [];
+        this.handlers = [];
+        this.indices = [];
+        this.hasBranch = false;
+        schedule(nextP, nextT, nextH, nextI, nextHasBranch);
+      };
+
+      schedule = (waveP, waveT, waveH, waveI, waveHasBranch) => {
+        const len = waveP.length;
+        if (len > 1 && !waveHasBranch) {
+          state.pending += 1;
+          Promise.all(waveP).then(
+            resolved => {
+              if (state.failed) {
+                return;
+              }
+              try {
+                for (let k = 0; k < len; k += 1) {
+                  waveH[k](this, waveT[k], resolved[k], false, waveI[k]);
+                }
+                flushQueued();
+              } catch (err) {
+                onFatal(err);
+                return;
+              }
+              finishOne();
+            },
+            () => {
+              if (state.failed) {
+                return;
+              }
+              schedule(waveP, waveT, waveH, waveI, true);
+              finishOne();
+            },
+          );
+          return;
+        }
+
+        state.pending += len;
+        const runItem = (idx: number, val: any, rejected: boolean) => {
+          if (state.failed) {
+            return;
+          }
+          try {
+            waveH[idx](this, waveT[idx], val, rejected, waveI[idx]);
+            flushQueued();
+          } catch (err) {
+            onFatal(err);
+            return;
+          }
+          finishOne();
+        };
+
+        for (let k = 0; k < len; k += 1) {
+          const idx = k;
+          Promise.resolve(waveP[idx]).then(
+            v => runItem(idx, v, false),
+            err => runItem(idx, err, true),
+          );
+        }
+      };
+
+      schedule(initP, initT, initH, initI, true);
+    });
   }
 
   async drain(rootOut: any): Promise<any> {
@@ -145,11 +282,13 @@ export class AsyncBatch {
       const waveT = this.targets;
       const waveH = this.handlers;
       const waveI = this.indices;
+      const waveHasBranch = this.hasBranch;
       const len = waveP.length;
       this.promises = [];
       this.targets = [];
       this.handlers = [];
       this.indices = [];
+      this.hasBranch = false;
 
       if (len === 1) {
         let val: any;
@@ -162,6 +301,9 @@ export class AsyncBatch {
           rejected = true;
         }
         waveH[0](this, waveT[0], val, rejected, waveI[0]);
+      } else if (waveHasBranch && len <= 64) {
+        // eslint-disable-next-line no-await-in-loop
+        await this.drainConcurrent(waveP, waveT, waveH, waveI);
       } else {
         let resolved: any[] | undefined;
         try {
@@ -170,25 +312,31 @@ export class AsyncBatch {
         } catch {
           // Error path only: settle in actual resolution/rejection order to match graphql-js error ordering
           // eslint-disable-next-line no-await-in-loop
-          await new Promise<void>(resolve => {
-            const state = { rem: len };
+          await new Promise<void>((resolve, reject) => {
+            const state = { rem: len, settled: false };
+            const runHandler = (idx: number, val: any, rejected: boolean) => {
+              if (state.settled) {
+                return;
+              }
+              try {
+                waveH[idx](this, waveT[idx], val, rejected, waveI[idx]);
+              } catch (handlerErr) {
+                state.settled = true;
+                suppressRejections(this.promises);
+                reject(handlerErr);
+                return;
+              }
+              state.rem -= 1;
+              if (state.rem === 0) {
+                state.settled = true;
+                resolve();
+              }
+            };
             for (let k = 0; k < len; k += 1) {
               const idx = k;
               Promise.resolve(waveP[idx]).then(
-                v => {
-                  waveH[idx](this, waveT[idx], v, false, waveI[idx]);
-                  state.rem -= 1;
-                  if (state.rem === 0) {
-                    resolve();
-                  }
-                },
-                err => {
-                  waveH[idx](this, waveT[idx], err, true, waveI[idx]);
-                  state.rem -= 1;
-                  if (state.rem === 0) {
-                    resolve();
-                  }
-                },
+                v => runHandler(idx, v, false),
+                err => runHandler(idx, err, true),
               );
             }
           });
@@ -235,38 +383,53 @@ export function finalizeAsyncDynamicObject(
   values: any[],
   nonNulls: boolean[],
 ): Promise<any> {
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     const out: Record<string, any> = {};
     const len = values.length;
-    const state = { remaining: 0, failed: false };
+    const state = { remaining: 0, failed: false, settled: false };
 
+    // Pre-populate keys in query order so Object.keys(out) matches GraphQL spec 7.2.2
     for (let i = 0; i < len; i += 1) {
       const v = values[i];
+      const key = keys[i];
       if (isPromiseLike(v)) {
+        setObjectProp(out, key, undefined);
         state.remaining += 1;
-        const key = keys[i];
         const isNN = nonNulls[i];
-        v.then(resolved => {
-          if (resolved === NON_NULL_ERR) {
-            if (isNN) {
-              state.failed = true;
-            } else {
-              out[key] = null;
+        v.then(
+          resolved => {
+            if (state.settled) {
+              return;
             }
-          } else {
-            out[key] = resolved;
-          }
-          state.remaining -= 1;
-          if (state.remaining === 0) {
-            resolve(state.failed ? NON_NULL_ERR : out);
-          }
-        });
+            if (resolved === NON_NULL_ERR) {
+              if (isNN) {
+                state.failed = true;
+              } else {
+                setObjectProp(out, key, null);
+              }
+            } else {
+              setObjectProp(out, key, resolved);
+            }
+            state.remaining -= 1;
+            if (state.remaining === 0) {
+              state.settled = true;
+              resolve(state.failed ? NON_NULL_ERR : out);
+            }
+          },
+          err => {
+            if (!state.settled) {
+              state.settled = true;
+              reject(err);
+            }
+          },
+        );
       } else {
-        out[keys[i]] = v;
+        setObjectProp(out, key, v);
       }
     }
 
     if (state.remaining === 0) {
+      state.settled = true;
       resolve(out);
     }
   });
@@ -318,14 +481,14 @@ export function executeSerialFields(
               if (entry.isNonNull) {
                 return NON_NULL_ERR;
               }
-              out[entry.responseKey] = null;
+              setObjectProp(out, entry.responseKey, null);
             } else {
-              out[entry.responseKey] = resolved;
+              setObjectProp(out, entry.responseKey, resolved);
             }
             return runFrom(i + 1);
           });
         }
-        out[entry.responseKey] = val;
+        setObjectProp(out, entry.responseKey, val);
       }
     }
     return out;
@@ -336,17 +499,27 @@ export function executeSerialFields(
 
 // --- Codegen helpers owned alongside AsyncBatch so the batch handshake lives in one place ---
 
+export function emitPropAssign(objExpr: string, key: string, valueExpr: string): string {
+  if (key === "__proto__") {
+    return `setObjectProp(${objExpr}, "__proto__", ${valueExpr})`;
+  }
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)) {
+    return `${objExpr}.${key} = ${valueExpr}`;
+  }
+  return `${objExpr}[${JSON.stringify(key)}] = ${valueExpr}`;
+}
+
 export function emitWrappedBatchHandlerCode(
   handlerName: string,
-  outProp: string,
+  responseKey: string,
   isNonNull: boolean,
 ): string {
   return [
     `function ${handlerName}(b, out, v) {`,
     `  if (v === NON_NULL_ERR) {`,
-    isNonNull ? `    b.fail(out);` : `    ${outProp} = null;`,
+    isNonNull ? `    b.fail(out);` : `    ${emitPropAssign("out", responseKey, "null")};`,
     `  } else {`,
-    `    ${outProp} = v;`,
+    `    ${emitPropAssign("out", responseKey, "v")};`,
     `  }`,
     `}`,
   ].join("\n");

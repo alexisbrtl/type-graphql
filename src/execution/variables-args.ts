@@ -5,6 +5,7 @@ import {
   type GraphQLField,
   GraphQLFloat,
   GraphQLID,
+  type GraphQLInputType,
   GraphQLInt,
   type GraphQLSchema,
   GraphQLString,
@@ -13,7 +14,9 @@ import {
   type ValueNode,
   getArgumentValues,
   getVariableValues,
+  isInputObjectType,
   isInputType,
+  isListType,
   isNonNullType,
   typeFromAST,
   valueFromAST,
@@ -166,6 +169,65 @@ export function compileVariableCoercer(
   }
 }
 
+export function cloneArgValue(value: any): any {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const len = value.length;
+    const out = new Array(len);
+    for (let i = 0; i < len; i += 1) {
+      out[i] = cloneArgValue(value[i]);
+    }
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    const out: Record<string, any> = proto === null ? Object.create(null) : {};
+    const keys = Object.keys(value);
+    for (const k of keys) {
+      out[k] = cloneArgValue(value[k]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function emitFreshValueExpr(val: unknown, addRef: (v: any) => string, depth = 0): string {
+  if (val === undefined) {
+    return "undefined";
+  }
+  if (val === null || typeof val === "boolean" || typeof val === "string") {
+    return JSON.stringify(val);
+  }
+  if (typeof val === "number") {
+    if (Number.isFinite(val)) {
+      return Object.is(val, -0) ? "-0" : String(val);
+    }
+    return addRef(val);
+  }
+  if (typeof val === "object") {
+    if (depth < 8) {
+      if (Array.isArray(val) && val.length <= 64) {
+        return `[${val.map(item => emitFreshValueExpr(item, addRef, depth + 1)).join(", ")}]`;
+      }
+      const proto = Object.getPrototypeOf(val);
+      if (proto === Object.prototype || proto === null) {
+        const keys = Object.keys(val);
+        if (keys.length <= 64) {
+          const rec = val as Record<string, unknown>;
+          const props = keys.map(
+            k => `${objLiteralKey(k)}: ${emitFreshValueExpr(rec[k], addRef, depth + 1)}`,
+          );
+          return `{ ${props.join(", ")} }`;
+        }
+      }
+    }
+    return `cloneArgValue(${addRef(val)})`;
+  }
+  return addRef(val);
+}
+
 export function tryCompileVariableArgs(
   fieldDef: GraphQLField<any, any>,
   fieldNode: FieldNode,
@@ -185,8 +247,9 @@ export function tryCompileVariableArgs(
     const argNode = argNodesMap.get(argDef.name);
     if (!argNode) {
       if (argDef.defaultValue !== undefined) {
-        const defRef = addRef(argDef.defaultValue);
-        literalProps.push(`${objLiteralKey(argDef.name)}: ${defRef}`);
+        literalProps.push(
+          `${objLiteralKey(argDef.name)}: ${emitFreshValueExpr(argDef.defaultValue, addRef)}`,
+        );
       } else if (isNonNullType(argDef.type)) {
         return null;
       }
@@ -196,8 +259,7 @@ export function tryCompileVariableArgs(
         return null;
       }
       if (val !== undefined) {
-        const valRef = addRef(val);
-        literalProps.push(`${objLiteralKey(argDef.name)}: ${valRef}`);
+        literalProps.push(`${objLiteralKey(argDef.name)}: ${emitFreshValueExpr(val, addRef)}`);
       }
     } else if (argNode.value.kind === Kind.VARIABLE) {
       const varName = argNode.value.name.value;
@@ -207,9 +269,9 @@ export function tryCompileVariableArgs(
       }
       const varExpr = propAccess("vars", varName);
       if (argDef.defaultValue !== undefined) {
-        const defRef = addRef(argDef.defaultValue);
+        const defExpr = emitFreshValueExpr(argDef.defaultValue, addRef);
         literalProps.push(
-          `${objLiteralKey(argDef.name)}: ${varExpr} !== undefined ? ${varExpr} : ${defRef}`,
+          `${objLiteralKey(argDef.name)}: ${varExpr} !== undefined ? ${varExpr} : ${defExpr}`,
         );
       } else if (varGuaranteedPresent) {
         literalProps.push(`${objLiteralKey(argDef.name)}: ${varExpr}`);
@@ -240,7 +302,7 @@ export function tryCompileSingleArgValue(
   const argNode = fieldNode.arguments?.find(a => a.name.value === argName);
   if (!argNode) {
     if (argDef.defaultValue !== undefined) {
-      return addRef(argDef.defaultValue);
+      return emitFreshValueExpr(argDef.defaultValue, addRef);
     }
     if (isNonNullType(argDef.type)) {
       return null;
@@ -252,7 +314,7 @@ export function tryCompileSingleArgValue(
     if (val === undefined && isNonNullType(argDef.type)) {
       return null;
     }
-    return val === undefined ? "undefined" : addRef(val);
+    return val === undefined ? "undefined" : emitFreshValueExpr(val, addRef);
   }
   if (argNode.value.kind === Kind.VARIABLE) {
     const varName = argNode.value.name.value;
@@ -262,8 +324,8 @@ export function tryCompileSingleArgValue(
     }
     const varAccess = `vars[${JSON.stringify(varName)}]`;
     if (argDef.defaultValue !== undefined) {
-      const defRef = addRef(argDef.defaultValue);
-      return `(${varAccess} !== undefined ? ${varAccess} : ${defRef})`;
+      const defExpr = emitFreshValueExpr(argDef.defaultValue, addRef);
+      return `(${varAccess} !== undefined ? ${varAccess} : ${defExpr})`;
     }
     return varAccess;
   }
@@ -274,6 +336,55 @@ export interface PreparedFieldArgs {
   argsExpr: string;
   argsDeclCode: string;
   argsSetupCode: string;
+}
+
+function hasUnconvertedMutableValue(val: unknown, gqlType: GraphQLInputType): boolean {
+  if (val === null || typeof val !== "object") {
+    return false;
+  }
+  const unwrapped = isNonNullType(gqlType) ? gqlType.ofType : gqlType;
+  if (isListType(unwrapped)) {
+    const elemType = isNonNullType(unwrapped.ofType) ? unwrapped.ofType.ofType : unwrapped.ofType;
+    if (!isInputObjectType(elemType)) {
+      return true;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (hasUnconvertedMutableValue(item, elemType)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  if (isInputObjectType(unwrapped)) {
+    const fields = unwrapped.getFields();
+    const rec = val as Record<string, unknown>;
+    for (const k of Object.keys(rec)) {
+      const field = fields[k];
+      if (field && hasUnconvertedMutableValue(rec[k], field.type)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // Custom scalar object value (e.g. a JSON scalar)
+  return true;
+}
+
+function hasUnconvertedMutableArgs(
+  fieldDef: GraphQLField<any, any>,
+  staticArgs: Record<string, any>,
+): boolean {
+  for (const argDef of fieldDef.args) {
+    if (
+      argDef.name in staticArgs &&
+      hasUnconvertedMutableValue(staticArgs[argDef.name], argDef.type)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function prepareFieldArguments(
@@ -329,16 +440,16 @@ export function prepareFieldArguments(
       argsSetupCode: "",
     };
   }
-  if (!canMutateArgs) {
+  if (!canMutateArgs && !hasUnconvertedMutableArgs(fieldDef, staticArgs!)) {
     return {
       argsExpr: addRef(staticArgs),
       argsDeclCode: "",
       argsSetupCode: "",
     };
   }
-  const staticArgsRef = addRef(staticArgs);
+  // Emit fresh object/array literals per invocation so resolver or middleware mutations never leak across requests
   return {
-    argsExpr: `{ ...${staticArgsRef} }`,
+    argsExpr: emitFreshValueExpr(staticArgs, addRef),
     argsDeclCode: "",
     argsSetupCode: "",
   };

@@ -13,12 +13,24 @@ import { executeCompiledDirect } from "./execute";
 export interface ApolloServerPluginOptions {
   /**
    * Optional root value or factory function passed to compiled execution.
+   * Note: because this plugin executes inside Apollo Server's `responseForOperation` hook,
+   * pass `rootValue` here rather than on the `ApolloServer` constructor if needed.
    */
   rootValue?: unknown | ((document: DocumentNode) => unknown);
   /**
    * Optional error formatter matching Apollo Server's `formatError` signature.
+   * Note: server-level `formatError` is bypassed by `responseForOperation`; pass it here when needed.
    */
   formatError?: (formattedError: GraphQLFormattedError, error: unknown) => GraphQLFormattedError;
+  /**
+   * Optional error observer invoked whenever compiled execution returns GraphQL errors
+   * (useful for error reporting / logging plugins since `responseForOperation` skips `didEncounterErrors`).
+   */
+  onErrors?: (errors: readonly GraphQLError[], requestContext: any) => void | Promise<void>;
+  /**
+   * Whether to include `extensions.stacktrace` on formatted errors (defaults to `false`).
+   */
+  includeStacktraceInErrorResponses?: boolean;
   /**
    * Whether to return HTTP 400 when variable coercion fails (default: true, matches Apollo Server 5).
    */
@@ -50,10 +62,27 @@ function hasIncrementalDirectives(document: DocumentNode): boolean {
 const EMPTY_HEADERS = new Map<string, string>();
 const EMPTY_HTTP_HEAD = { headers: EMPTY_HEADERS };
 
+function isBadUserInputGraphQLError(err: GraphQLError): boolean {
+  if (err.nodes?.length !== 1) {
+    return false;
+  }
+  const node = err.nodes[0];
+  if (node.kind !== Kind.VARIABLE_DEFINITION) {
+    return false;
+  }
+  const varName = node.variable.name.value;
+  return (
+    err.message.startsWith(`Variable "$${varName}" has invalid value`) ||
+    err.message.startsWith(`Variable "$${varName}" got invalid value `) ||
+    err.message.startsWith(`Variable "$${varName}" of required type `) ||
+    err.message.startsWith(`Variable "$${varName}" of non-null type `)
+  );
+}
+
 function formatGraphQLErrors(
   errors: readonly GraphQLError[],
   formatError: ApolloServerPluginOptions["formatError"],
-  isVariableCoercionError: boolean,
+  includeStacktrace: boolean,
 ): {
   formattedErrors: GraphQLFormattedError[];
   httpStatus?: number;
@@ -67,7 +96,16 @@ function formatGraphQLErrors(
     const extensions = rawJson.extensions ? { ...rawJson.extensions } : {};
 
     if (extensions.code === undefined) {
-      extensions.code = isVariableCoercionError ? "BAD_USER_INPUT" : "INTERNAL_SERVER_ERROR";
+      extensions.code = isBadUserInputGraphQLError(err)
+        ? "BAD_USER_INPUT"
+        : "INTERNAL_SERVER_ERROR";
+    }
+
+    if (includeStacktrace && extensions.stacktrace === undefined) {
+      const stack = err.originalError?.stack ?? err.stack;
+      if (typeof stack === "string") {
+        extensions.stacktrace = stack.split("\n");
+      }
     }
 
     if (extensions.http && typeof extensions.http === "object") {
@@ -103,31 +141,30 @@ function formatGraphQLErrors(
  *
  * Automatically falls back to Apollo Server's default pipeline for incremental
  * delivery (`@defer` / `@stream`) or unresolved operations.
+ *
+ * Trade-off: because Apollo Server skips its default execution phase when
+ * `responseForOperation` returns a response, per-field hooks (`executionDidStart`,
+ * `willResolveField`), `didEncounterErrors`, and server-level `formatError` /
+ * `rootValue` / `fieldResolver` are bypassed. Use the plugin options (`formatError`,
+ * `onErrors`, `rootValue`, `includeStacktraceInErrorResponses`) when needed.
  */
 export function createApolloServerPlugin(options: ApolloServerPluginOptions = {}) {
   let currentSchema: GraphQLSchema | undefined;
-  const { formatError, rootValue, status400ForVariableCoercionErrors = true } = options;
+  const {
+    formatError,
+    onErrors,
+    rootValue,
+    includeStacktraceInErrorResponses = false,
+    status400ForVariableCoercionErrors = true,
+  } = options;
   const hasRootValueFn = typeof rootValue === "function";
 
-  const toApolloResponse = (requestContext: any, result: ExecutionResult): any => {
-    if (!result.errors || result.errors.length === 0) {
-      return {
-        http: EMPTY_HTTP_HEAD,
-        body: {
-          kind: "single",
-          singleResult: result,
-        },
-      };
-    }
-
+  const buildErrorResponse = (result: ExecutionResult): any => {
     const isVariableCoercionError = result.data === undefined;
-    // eslint-disable-next-line no-param-reassign
-    requestContext.errors = result.errors;
-
     const { formattedErrors, httpStatus, httpHeaders } = formatGraphQLErrors(
-      result.errors,
+      result.errors!,
       formatError,
-      isVariableCoercionError,
+      includeStacktraceInErrorResponses,
     );
 
     let finalStatus = httpStatus;
@@ -148,6 +185,30 @@ export function createApolloServerPlugin(options: ApolloServerPluginOptions = {}
         },
       },
     };
+  };
+
+  const toApolloResponse = (requestContext: any, result: ExecutionResult): any => {
+    if (!result.errors || result.errors.length === 0) {
+      return {
+        http: EMPTY_HTTP_HEAD,
+        body: {
+          kind: "single",
+          singleResult: result,
+        },
+      };
+    }
+
+    // eslint-disable-next-line no-param-reassign
+    requestContext.errors = result.errors;
+
+    if (onErrors) {
+      const hookResult = onErrors(result.errors, requestContext);
+      if (isPromiseLike(hookResult)) {
+        return hookResult.then(() => buildErrorResponse(result));
+      }
+    }
+
+    return buildErrorResponse(result);
   };
 
   const requestListener = {

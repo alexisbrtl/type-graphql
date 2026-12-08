@@ -23,6 +23,32 @@ export function applyAuthChecker(
 }
 
 /**
+ * Lightweight Promise-compatible thenable returned by `next()` on synchronous completions.
+ * Avoids allocating a full V8 JSPromise on the `return next()` fast path (unwrapped by identity
+ * check in the guarded step runner), while supporting `.then()`, `.catch()`, `.finally()`, and
+ * `await next()` transparently.
+ */
+class SyncNext {
+  readonly value: any;
+
+  constructor(value: any) {
+    this.value = value;
+  }
+
+  then(onFulfilled?: any, onRejected?: any): Promise<any> {
+    return Promise.resolve(this.value).then(onFulfilled, onRejected);
+  }
+
+  catch(onRejected?: any): Promise<any> {
+    return Promise.resolve(this.value).catch(onRejected);
+  }
+
+  finally(onFinally?: any): Promise<any> {
+    return Promise.resolve(this.value).finally(onFinally);
+  }
+}
+
+/**
  * Zero-extra-closure runners for a single chain step (function vs class middleware),
  * kept monomorphic for V8 while enforcing TypeGraphQL's `next()` double-call guard
  * and sync-first fallback semantics.
@@ -35,22 +61,33 @@ function runGuardedFnStep(
 ): any {
   let nextCalled = false;
   let nextResult: any;
-  const next = (): any => {
+  let syncNext: SyncNext | undefined;
+  const next = (): Promise<any> => {
     if (nextCalled) {
       throw new Error("next() called multiple times");
     }
     nextCalled = true;
-    const innerRes = inner(resolverData, finalHandler);
+    let innerRes: any;
+    try {
+      innerRes = inner(resolverData, finalHandler);
+    } catch (err) {
+      return Promise.reject(err);
+    }
     if (isPromiseLike(innerRes)) {
-      return innerRes.then(val => {
+      const p = innerRes instanceof Promise ? innerRes : Promise.resolve(innerRes);
+      return p.then(val => {
         nextResult = val;
         return val;
       });
     }
     nextResult = innerRes;
-    return innerRes;
+    syncNext = new SyncNext(innerRes);
+    return syncNext as unknown as Promise<any>;
   };
-  const result = mwFn(resolverData, next);
+  const result: any = mwFn(resolverData, next);
+  if (result === syncNext && syncNext !== undefined) {
+    return nextResult;
+  }
   if (isPromiseLike(result)) {
     return result.then(val => (val !== undefined ? val : nextResult));
   }
@@ -65,22 +102,33 @@ function runGuardedClassStep(
 ): any {
   let nextCalled = false;
   let nextResult: any;
-  const next = (): any => {
+  let syncNext: SyncNext | undefined;
+  const next = (): Promise<any> => {
     if (nextCalled) {
       throw new Error("next() called multiple times");
     }
     nextCalled = true;
-    const innerRes = inner(resolverData, finalHandler);
+    let innerRes: any;
+    try {
+      innerRes = inner(resolverData, finalHandler);
+    } catch (err) {
+      return Promise.reject(err);
+    }
     if (isPromiseLike(innerRes)) {
-      return innerRes.then(val => {
+      const p = innerRes instanceof Promise ? innerRes : Promise.resolve(innerRes);
+      return p.then(val => {
         nextResult = val;
         return val;
       });
     }
     nextResult = innerRes;
-    return innerRes;
+    syncNext = new SyncNext(innerRes);
+    return syncNext as unknown as Promise<any>;
   };
   const result = instance.use(resolverData, next);
+  if (result === syncNext && syncNext !== undefined) {
+    return nextResult;
+  }
   if (isPromiseLike(result)) {
     return result.then(val => (val !== undefined ? val : nextResult));
   }
@@ -101,21 +149,32 @@ function runGuardedBasicField(
   const resolverData: ResolverData<any> = { root, args, context, info };
   let nextCalled = false;
   let nextResult: any;
-  const result = fn(resolverData, () => {
+  let syncNext: SyncNext | undefined;
+  const result: any = fn(resolverData, () => {
     if (nextCalled) {
       throw new Error("next() called multiple times");
     }
     nextCalled = true;
-    const val = root[fieldName];
+    let val: any;
+    try {
+      val = root[fieldName];
+    } catch (err) {
+      return Promise.reject(err);
+    }
     if (isPromiseLike(val)) {
-      return val.then(v => {
+      const p = val instanceof Promise ? val : Promise.resolve(val);
+      return p.then(v => {
         nextResult = v;
         return v;
       });
     }
     nextResult = val;
-    return val;
+    syncNext = new SyncNext(val);
+    return syncNext as unknown as Promise<any>;
   });
+  if (result === syncNext && syncNext !== undefined) {
+    return nextResult;
+  }
   if (isPromiseLike(result)) {
     return result.then(val => (val !== undefined ? val : nextResult));
   }

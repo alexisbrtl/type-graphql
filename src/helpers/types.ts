@@ -103,62 +103,40 @@ export function getUndefinedOwnKeys(Target: Function): string[] | null {
   return cached;
 }
 
-export function isScalarOrSimpleTarget(Target: any): boolean {
+function isSimpleConstructor(constructor: any): boolean {
   return (
-    typeof Target !== "function" ||
-    Target === String ||
-    Target === Boolean ||
-    Target === Number ||
-    Target === Date ||
-    Target === Array ||
-    Target === Promise
+    constructor === String ||
+    constructor === Boolean ||
+    constructor === Number ||
+    constructor === Date ||
+    constructor === Array ||
+    constructor === Promise
   );
 }
 
+export function isScalarOrSimpleTarget(Target: any): boolean {
+  return typeof Target !== "function" || isSimpleConstructor(Target);
+}
+
 export function compileTargetConverter(Target: Function): (data: any) => any {
-  const undefinedKeys = getUndefinedOwnKeys(Target);
-  if (undefinedKeys === null) {
-    return (data: any) => {
-      if (data == null || data instanceof Target) {
-        return data;
-      }
-      const { constructor } = data;
-      if (constructor === Object) {
-        return Object.assign(new (Target as new () => Record<string, unknown>)(), data);
-      }
-      if (
-        constructor === String ||
-        constructor === Boolean ||
-        constructor === Number ||
-        constructor === Date ||
-        constructor === Array ||
-        constructor === Promise
-      ) {
-        return data;
-      }
-      return Object.assign(new (Target as new () => Record<string, unknown>)(), data);
-    };
-  }
+  let undefinedKeys: string[] | null | undefined;
   return (data: any) => {
     if (data == null || data instanceof Target) {
       return data;
     }
     const { constructor } = data;
-    if (
-      constructor !== Object &&
-      (constructor === String ||
-        constructor === Boolean ||
-        constructor === Number ||
-        constructor === Date ||
-        constructor === Array ||
-        constructor === Promise)
-    ) {
+    if (constructor !== Object && isSimpleConstructor(constructor)) {
       return data;
     }
+    if (undefinedKeys === undefined) {
+      undefinedKeys = getUndefinedOwnKeys(Target);
+    }
     const instance = new (Target as new () => Record<string, unknown>)();
-    for (const key of undefinedKeys) {
-      if (instance[key] === undefined && !(key in data)) {
-        delete instance[key];
+    if (undefinedKeys !== null) {
+      for (const key of undefinedKeys) {
+        if (instance[key] === undefined && !(key in data)) {
+          delete instance[key];
+        }
       }
     }
     return Object.assign(instance, data);
@@ -188,15 +166,7 @@ export function convertToType(Target: any, data?: object): object | undefined {
     return data;
   }
   // skip converting simple types
-  const { constructor } = data;
-  if (
-    constructor === String ||
-    constructor === Boolean ||
-    constructor === Number ||
-    constructor === Date ||
-    constructor === Array ||
-    constructor === Promise
-  ) {
+  if (isSimpleConstructor(data.constructor)) {
     return data;
   }
   // skip converting already converted types

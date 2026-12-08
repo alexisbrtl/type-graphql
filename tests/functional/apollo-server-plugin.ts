@@ -375,4 +375,34 @@ describe("Apollo Server 5 compiled execution plugin", () => {
     await serverPlain.stop();
     await serverMw.stop();
   });
+
+  it("invokes onErrors observer and optionally includes stacktrace in error extensions", async () => {
+    const observed: string[] = [];
+    const errSchema = await buildSchema({
+      resolvers: [ApolloItemResolver, NestedItemResolver],
+      authChecker: async () => true,
+    });
+
+    const server = new ApolloServer({
+      schema: errSchema,
+      plugins: [
+        createApolloServerPlugin({
+          includeStacktraceInErrorResponses: true,
+          onErrors: errors => {
+            for (const err of errors) {
+              observed.push(err.message);
+            }
+          },
+        }),
+      ],
+    });
+    await server.start();
+
+    const errRes = await server.executeOperation({ query: "{ failQuery }" });
+    const single = getSingleResult(errRes);
+    expect(observed).toEqual(["boom"]);
+    expect(Array.isArray(single.errors[0].extensions?.stacktrace)).toBe(true);
+
+    await server.stop();
+  });
 });

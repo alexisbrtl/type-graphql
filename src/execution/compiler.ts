@@ -20,7 +20,7 @@ import {
 import { getResolverPlan } from "@/resolvers/resolver-plan";
 import { type MaybePromise } from "@/typings";
 import { isPromiseLike } from "@/utils/isPromiseLike";
-import { type ObjectExecFn, emitBatchObjectEnqueueFn } from "./async-batch";
+import { type ObjectExecFn, emitBatchObjectEnqueueFn, emitPropAssign } from "./async-batch";
 import {
   type CodegenContext,
   type ConvertedRootBinding,
@@ -125,6 +125,8 @@ function collectSharedRootConversions(
 }
 
 class QueryCompiler implements CodegenContext {
+  private static readonly MAX_COMPILED_FUNCTIONS = 200;
+
   private refs: any[] = [];
 
   readonly fnBodies: string[] = [];
@@ -143,7 +145,7 @@ class QueryCompiler implements CodegenContext {
     this.nonNullOpVars = new Set<string>();
     if (operation.variableDefinitions) {
       for (const varDef of operation.variableDefinitions) {
-        if (varDef.type.kind === Kind.NON_NULL_TYPE || varDef.defaultValue !== undefined) {
+        if (varDef.type.kind === Kind.NON_NULL_TYPE) {
           this.nonNullOpVars.add(varDef.variable.name.value);
         }
       }
@@ -173,6 +175,10 @@ class QueryCompiler implements CodegenContext {
     listDepth: number,
     infoTplRef: string | null,
   ): string {
+    if (this.needsFallback || this.fnCounter >= QueryCompiler.MAX_COMPILED_FUNCTIONS) {
+      this.needsFallback = true;
+      return "";
+    }
     const fnName = this.nextFnName("list");
     const itemPathKeys = [...parentPathKeys, null];
     const itemPathTypes = [...parentPathTypes, undefined];
@@ -206,10 +212,17 @@ class QueryCompiler implements CodegenContext {
     });
 
     const listLegacyHandler = itemIsNonNull ? "handleListItemNonNull" : "handleListItemNullable";
+    const normalizeIdxLines =
+      listDepth > 0
+        ? [
+            `  if (typeof listIdx === "number") listIdx = [listIdx]; else if (listIdx == null) listIdx = [];`,
+          ]
+        : [];
 
     const body = supportsBatchItems
       ? [
           `function ${fnName}(items, ctx, rootVal, vars, errors, listIdx, batch) {`,
+          ...normalizeIdxLines,
           `  const src = undefined;`,
           `  const len = items.length;`,
           `  const out = new Array(len);`,
@@ -228,7 +241,7 @@ class QueryCompiler implements CodegenContext {
           `  if (hasLegacyAsync) {`,
           `    if (typeof activeBatch === "object") {`,
           `      for (let i = 0; i < len; i += 1) {`,
-          `        if (isPromise(out[i])) activeBatch.push(out[i], out, ${listLegacyHandler}, i);`,
+          `        if (isPromise(out[i])) activeBatch.pushBranch(out[i], out, ${listLegacyHandler}, i);`,
           `      }`,
           `      hasAsync = true;`,
           `    } else {`,
@@ -244,6 +257,7 @@ class QueryCompiler implements CodegenContext {
         ].join("\n")
       : [
           `function ${fnName}(items, ctx, rootVal, vars, errors, listIdx) {`,
+          ...normalizeIdxLines,
           `  const src = undefined;`,
           `  const len = items.length;`,
           `  const out = new Array(len);`,
@@ -275,6 +289,10 @@ class QueryCompiler implements CodegenContext {
     parentPathTypes: Array<string | undefined>,
     listDepth: number,
   ): string {
+    if (this.needsFallback || this.fnCounter >= QueryCompiler.MAX_COMPILED_FUNCTIONS) {
+      this.needsFallback = true;
+      return "";
+    }
     const fnName = this.nextFnName("obj");
     const collectedFields = collectFields(this.schema, this.fragments, objectType, selectionSets);
     const schemaFields = objectType.getFields();
@@ -459,7 +477,7 @@ class QueryCompiler implements CodegenContext {
 
         if (cf.fieldName === "__typename") {
           const valLit = JSON.stringify(objectType.name);
-          lines.push(`${indent}out[${JSON.stringify(cf.responseKey)}] = ${valLit};`);
+          lines.push(`${indent}${emitPropAssign("out", cf.responseKey, valLit)};`);
           lines.push(`${indent}asyncKeys.push(${JSON.stringify(cf.responseKey)});`);
           lines.push(`${indent}asyncVals.push(${valLit});`);
           lines.push(`${indent}asyncNN.push(true);`);
@@ -526,7 +544,7 @@ class QueryCompiler implements CodegenContext {
               lines.push(`${indent}}`);
             }
 
-            lines.push(`${indent}out[${JSON.stringify(cf.responseKey)}] = ${varName};`);
+            lines.push(`${indent}${emitPropAssign("out", cf.responseKey, varName)};`);
             lines.push(`${indent}asyncKeys.push(${JSON.stringify(cf.responseKey)});`);
             lines.push(`${indent}asyncVals.push(${varName});`);
             lines.push(`${indent}asyncNN.push(${isNonNull});`);

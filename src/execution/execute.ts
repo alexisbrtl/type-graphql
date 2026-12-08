@@ -62,7 +62,7 @@ function getOrCompileDocument(
     schemaDocMap.set(document, docEntry);
   }
 
-  if (operationName == null || operationName === "") {
+  if (operationName == null) {
     let cached = docEntry.defaultOp;
     if (cached === undefined) {
       cached = compileQuery(schema, document, operationName);
@@ -222,56 +222,60 @@ export function executeSync(args: ExecutionArgs): ExecutionResult {
  * Caches parsing, validation, and JIT query compilation per `(schema, source, operationName)`.
  */
 export function graphql(args: GraphQLArgs): Promise<ExecutionResult> {
-  if (args.fieldResolver || args.typeResolver) {
-    const schemaValidationErrors = validateSchema(args.schema);
-    if (schemaValidationErrors.length > 0) {
-      return Promise.resolve({ errors: schemaValidationErrors });
-    }
-    let document: DocumentNode;
-    try {
-      document = parse(args.source);
-    } catch (syntaxError) {
-      return Promise.resolve({ errors: [syntaxError as any] });
-    }
-    const validationErrors = validate(args.schema, document);
-    if (validationErrors.length > 0) {
-      return Promise.resolve({ errors: validationErrors });
-    }
-    return Promise.resolve(
-      graphqlJsExecute({
-        schema: args.schema,
-        document,
-        rootValue: args.rootValue,
-        contextValue: args.contextValue,
-        variableValues: args.variableValues,
-        operationName: args.operationName,
-        fieldResolver: args.fieldResolver,
-        typeResolver: args.typeResolver,
-      }),
-    );
-  }
-
-  const entry = getOrCompileSource(args.schema, args.source, args.operationName);
-  if (entry.errors) {
-    return Promise.resolve({ errors: entry.errors });
-  }
-
-  const compiled = entry.compiled!;
-  const posFn = compiled[EXECUTE_POSITIONAL];
-  const result =
-    posFn !== undefined
-      ? posFn(
-          args.rootValue,
-          args.contextValue,
-          args.variableValues as Record<string, unknown> | null | undefined,
-        )
-      : compiled.execute({
+  try {
+    if (args.fieldResolver || args.typeResolver) {
+      const schemaValidationErrors = validateSchema(args.schema);
+      if (schemaValidationErrors.length > 0) {
+        return Promise.resolve({ errors: schemaValidationErrors });
+      }
+      let document: DocumentNode;
+      try {
+        document = parse(args.source);
+      } catch (syntaxError) {
+        return Promise.resolve({ errors: [syntaxError as any] });
+      }
+      const validationErrors = validate(args.schema, document);
+      if (validationErrors.length > 0) {
+        return Promise.resolve({ errors: validationErrors });
+      }
+      return Promise.resolve(
+        graphqlJsExecute({
+          schema: args.schema,
+          document,
           rootValue: args.rootValue,
           contextValue: args.contextValue,
-          variableValues: args.variableValues as Record<string, unknown> | null | undefined,
-        });
+          variableValues: args.variableValues,
+          operationName: args.operationName,
+          fieldResolver: args.fieldResolver,
+          typeResolver: args.typeResolver,
+        }),
+      );
+    }
 
-  return result instanceof Promise ? result : Promise.resolve(result);
+    const entry = getOrCompileSource(args.schema, args.source, args.operationName);
+    if (entry.errors) {
+      return Promise.resolve({ errors: entry.errors });
+    }
+
+    const compiled = entry.compiled!;
+    const posFn = compiled[EXECUTE_POSITIONAL];
+    const result =
+      posFn !== undefined
+        ? posFn(
+            args.rootValue,
+            args.contextValue,
+            args.variableValues as Record<string, unknown> | null | undefined,
+          )
+        : compiled.execute({
+            rootValue: args.rootValue,
+            contextValue: args.contextValue,
+            variableValues: args.variableValues as Record<string, unknown> | null | undefined,
+          });
+
+    return result instanceof Promise ? result : Promise.resolve(result);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 }
 
 /**

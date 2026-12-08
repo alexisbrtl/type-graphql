@@ -23,6 +23,7 @@ import {
   finalizeAsyncList,
   handleListItemNonNull,
   handleListItemNullable,
+  setObjectProp,
   suppressRejections,
 } from "./async-batch";
 import {
@@ -34,7 +35,7 @@ import {
   snapshotListIdx,
   toMutableListIdx,
 } from "./path-info";
-import { EMPTY_ARGS, getArgs } from "./variables-args";
+import { EMPTY_ARGS, cloneArgValue, getArgs } from "./variables-args";
 
 export function recordError(
   rawError: unknown,
@@ -747,6 +748,8 @@ export const runtimeHelpers = {
   finalizeAsyncDynamicObject,
   finalizeAsyncList,
   executeSerialFields,
+  setObjectProp,
+  cloneArgValue,
   getArgs,
 };
 

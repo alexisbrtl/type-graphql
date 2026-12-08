@@ -26,7 +26,7 @@ function createCleanInstance(
 }
 
 function createObjectConverter(Target: Function, fields: CompiledField[]): (data: any) => any {
-  const undefinedKeys = getUndefinedOwnKeys(Target);
+  let undefinedKeys: string[] | null | undefined;
   const fieldCount = fields.length;
 
   const convertOne = (data: any): any => {
@@ -42,6 +42,9 @@ function createObjectConverter(Target: Function, fields: CompiledField[]): (data
       return out;
     }
 
+    if (undefinedKeys === undefined) {
+      undefinedKeys = getUndefinedOwnKeys(Target);
+    }
     const instance = createCleanInstance(Target, data, undefinedKeys);
     for (let i = 0; i < fieldCount; i += 1) {
       const field = fields[i];
@@ -113,7 +116,7 @@ export function compileValueConverter(
   }
 
   const compiledFields: CompiledField[] = [];
-  const undefinedKeys = getUndefinedOwnKeys(inputType.target);
+  let undefinedKeys: string[] | null | undefined;
 
   // Register converter shell before recursing to support circular InputTypes
   const convertInput = (data: any): any => {
@@ -129,6 +132,9 @@ export function compileValueConverter(
       return out;
     }
 
+    if (undefinedKeys === undefined) {
+      undefinedKeys = getUndefinedOwnKeys(inputType.target);
+    }
     const instance = createCleanInstance(inputType.target, data, undefinedKeys);
     for (const field of compiledFields) {
       const value = data[field.name];

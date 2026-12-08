@@ -282,7 +282,18 @@ export function compileParamsInvoker(
     return {
       invoke: (targetInstance, method, root, args, context, info, resolverData) => {
         const p0 = e0(root, args, context, info, resolverData);
-        const p1 = e1(root, args, context, info, resolverData);
+        let p1: any;
+        try {
+          p1 = e1(root, args, context, info, resolverData);
+        } catch (err) {
+          if (isPromiseLike(p0)) {
+            p0.then(
+              () => undefined,
+              () => undefined,
+            );
+          }
+          throw err;
+        }
         if (isPromiseLike(p0) || isPromiseLike(p1)) {
           return Promise.all([p0, p1]).then(([v0, v1]) => method.call(targetInstance, v0, v1));
         }
@@ -319,8 +330,26 @@ export function compileParamsInvoker(
     return {
       invoke: (targetInstance, method, root, args, context, info, resolverData) => {
         const p0 = e0(root, args, context, info, resolverData);
-        const p1 = e1(root, args, context, info, resolverData);
-        const p2 = e2(root, args, context, info, resolverData);
+        let p1: any;
+        let p2: any;
+        try {
+          p1 = e1(root, args, context, info, resolverData);
+          p2 = e2(root, args, context, info, resolverData);
+        } catch (err) {
+          if (isPromiseLike(p0)) {
+            p0.then(
+              () => undefined,
+              () => undefined,
+            );
+          }
+          if (isPromiseLike(p1)) {
+            p1.then(
+              () => undefined,
+              () => undefined,
+            );
+          }
+          throw err;
+        }
         if (isPromiseLike(p0) || isPromiseLike(p1) || isPromiseLike(p2)) {
           return Promise.all([p0, p1, p2]).then(([v0, v1, v2]) =>
             method.call(targetInstance, v0, v1, v2),
@@ -358,7 +387,22 @@ export function compileParamsInvoker(
       const paramValues = new Array(count);
       let hasPromise = false;
       for (let i = 0; i < count; i += 1) {
-        const val = extractors[i](root, args, context, info, resolverData);
+        let val: any;
+        try {
+          val = extractors[i](root, args, context, info, resolverData);
+        } catch (err) {
+          if (hasPromise) {
+            for (let j = 0; j < i; j += 1) {
+              if (isPromiseLike(paramValues[j])) {
+                paramValues[j].then(
+                  () => undefined,
+                  () => undefined,
+                );
+              }
+            }
+          }
+          throw err;
+        }
         paramValues[i] = val;
         if (isPromiseLike(val)) {
           hasPromise = true;

@@ -16,10 +16,9 @@ import {
   isScalarType,
 } from "graphql";
 import { TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE } from "@/schema/utils";
-import { emitBatchChildDispatch, emitWrappedBatchHandlerCode } from "./async-batch";
+import { emitBatchChildDispatch, emitPropAssign, emitWrappedBatchHandlerCode } from "./async-batch";
 import { type CodegenContext } from "./field-resolution";
 import { type InfoTemplate, buildPathSpec } from "./path-info";
-import { propAccess } from "./selection-collector";
 
 export interface DirectAsyncCollector {
   responseKey: string;
@@ -54,10 +53,10 @@ interface NormalizedCompletionContext extends ValueCompletionOptions {
   fieldNameLit: string;
   listIdxArg: string;
   infoArg: string;
-  outProp: string;
+  assignOut: (valExpr: string) => string;
   outKeyLit: string;
   emitWrappedHandler: () => string;
-  pushWrappedPromiseHandler: () => void;
+  pushWrappedPromiseHandler: (isBranch?: boolean) => void;
 }
 
 function emitScalarCompletion(ctx: CodegenContext, c: NormalizedCompletionContext): string {
@@ -77,7 +76,7 @@ function emitScalarCompletion(ctx: CodegenContext, c: NormalizedCompletionContex
     hasAsyncVar,
     onNonNullErr,
     directAsync,
-    outProp,
+    assignOut,
     pushWrappedPromiseHandler,
   } = c;
 
@@ -107,12 +106,12 @@ function emitScalarCompletion(ctx: CodegenContext, c: NormalizedCompletionContex
         `function ${hName}(b, out, v, rej, savedIdx) {`,
         `  if (rej) {`,
         `    const c = recordError(v, ${fieldNodesRef}, ${pathSpecRef}, savedIdx, b.errors, ${isNonNull});`,
-        `    if (c === NON_NULL_ERR) { b.fail(out); } else { ${outProp} = null; }`,
+        `    if (c === NON_NULL_ERR) { b.fail(out); } else { ${assignOut("null")}; }`,
         `  } else if (${fastCheckV}) {`,
-        `    ${outProp} = v;`,
+        `    ${assignOut("v")};`,
         `  } else {`,
         `    const c = completeScalarSync(${scalarRef}, v, ${isNonNull}, ${parentNameLit}, ${fieldNameLit}, ${fieldNodesRef}, ${pathSpecRef}, savedIdx, b.errors);`,
-        `    if (c === NON_NULL_ERR) { b.fail(out); } else { ${outProp} = c; }`,
+        `    if (c === NON_NULL_ERR) { b.fail(out); } else { ${assignOut("c")}; }`,
         `  }`,
         `}`,
       ].join("\n"),
@@ -265,7 +264,7 @@ function emitObjectCompletion(ctx: CodegenContext, c: NormalizedCompletionContex
     onNonNullErr,
     inBatchList,
     directAsync,
-    outProp,
+    assignOut,
     outKeyLit,
     emitWrappedHandler,
     pushWrappedPromiseHandler,
@@ -288,11 +287,14 @@ function emitObjectCompletion(ctx: CodegenContext, c: NormalizedCompletionContex
     pathTypes,
     listDepth,
   );
+  if (!objFnName) {
+    return "";
+  }
   const objTypeRef = ctx.addRef(innerType);
   const slowCall = `${varName} = completeObjectSlow(${objTypeRef}, ${objFnName}, ${varName}, ${isNonNull}, ${parentNameLit}, ${fieldNameLit}, ${fieldNodesRef}, ${pathSpecRef}, ${listIdxArg}, ctx, rootVal, vars, errors, ${isDefaultResolver}, src, ${argsExpr}, ${infoArg}, ${listDepth});`;
 
   if (innerType.isTypeOf) {
-    pushWrappedPromiseHandler();
+    pushWrappedPromiseHandler(true);
     return [
       `${slowCall}`,
       ...(isNonNull ? [`if (${varName} === NON_NULL_ERR) { ${onNonNullErr} }`] : []),
@@ -315,14 +317,14 @@ function emitObjectCompletion(ctx: CodegenContext, c: NormalizedCompletionContex
     const hObj = ctx.nextFnName("ho");
     const resolvedNullBranch = isNonNull
       ? `recordNonNullError(${parentNameLit}, ${fieldNameLit}, ${fieldNodesRef}, ${pathSpecRef}, savedIdx, b.errors); b.fail(out);`
-      : `${outProp} = null;`;
+      : `${assignOut("null")};`;
 
     ctx.fnBodies.push(
       [
         `function ${hObj}(b, out, v, rej, savedIdx) {`,
         `  if (rej) {`,
         `    const c = recordError(v, ${fieldNodesRef}, ${pathSpecRef}, savedIdx, b.errors, ${isNonNull});`,
-        `    if (c === NON_NULL_ERR) { b.fail(out); } else { ${outProp} = null; }`,
+        `    if (c === NON_NULL_ERR) { b.fail(out); } else { ${assignOut("null")}; }`,
         `    return;`,
         `  }`,
         `  if (v == null) {`,
@@ -333,22 +335,22 @@ function emitObjectCompletion(ctx: CodegenContext, c: NormalizedCompletionContex
         `    const before = b.promises.length;`,
         `    const c = ${objFnName}(v, b.ctx, b.rootVal, b.vars, b.errors, savedIdx, b);`,
         `    if (c === NON_NULL_ERR) {`,
-        isNonNull ? `      b.fail(out);` : `      ${outProp} = null;`,
+        isNonNull ? `      b.fail(out);` : `      ${assignOut("null")};`,
         `    } else if (isPromise(c)) {`,
-        `      b.push(c, out, ${hWrap}, savedIdx);`,
+        `      b.pushBranch(c, out, ${hWrap}, savedIdx);`,
         `    } else {`,
-        `      ${outProp} = c;`,
+        `      ${assignOut("c")};`,
         `      if (b.promises.length > before) b.link(c, out, ${outKeyLit}, ${isNonNull});`,
         `    }`,
         `    return;`,
         `  }`,
         `  const c = completeObjectSync(${objTypeRef}, ${objFnName}, v, ${isNonNull}, ${parentNameLit}, ${fieldNameLit}, ${fieldNodesRef}, ${pathSpecRef}, savedIdx, b.ctx, b.rootVal, b.vars, b.errors, ${infoArg}, ${listDepth});`,
         `  if (isPromise(c)) {`,
-        `    b.push(c, out, ${hWrap}, savedIdx);`,
+        `    b.pushBranch(c, out, ${hWrap}, savedIdx);`,
         `  } else if (c === NON_NULL_ERR) {`,
-        isNonNull ? `    b.fail(out);` : `    ${outProp} = null;`,
+        isNonNull ? `    b.fail(out);` : `    ${assignOut("null")};`,
         `  } else {`,
-        `    ${outProp} = c;`,
+        `    ${assignOut("c")};`,
         `  }`,
         `}`,
       ].join("\n"),
@@ -357,11 +359,11 @@ function emitObjectCompletion(ctx: CodegenContext, c: NormalizedCompletionContex
     directAsync.handlers.push(
       [
         `if (${rawFlag}) {`,
-        `  b.push(${varName}, out, ${hObj}, savedIdx);`,
+        `  b.pushBranch(${varName}, out, ${hObj}, savedIdx);`,
         `} else if (${batchedFlag}) {`,
         `  b.link(${varName}, out, ${outKeyLit}, ${isNonNull});`,
         `} else if (isPromise(${varName})) {`,
-        `  b.push(${varName}, out, ${hWrap}, savedIdx);`,
+        `  b.pushBranch(${varName}, out, ${hWrap}, savedIdx);`,
         `}`,
       ].join("\n"),
     );
@@ -411,7 +413,7 @@ function emitObjectCompletion(ctx: CodegenContext, c: NormalizedCompletionContex
     ].join("\n");
   }
 
-  pushWrappedPromiseHandler();
+  pushWrappedPromiseHandler(true);
   const asyncNullableWrap = isNonNull
     ? ""
     : `${varName} = ${varName}.then(r => (r === NON_NULL_ERR ? null : r));\n    `;
@@ -463,7 +465,7 @@ function emitAbstractCompletion(ctx: CodegenContext, c: NormalizedCompletionCont
     return "";
   }
 
-  pushWrappedPromiseHandler();
+  pushWrappedPromiseHandler(true);
   const subSelectionSets: SelectionSetNode[] = [];
   for (const node of fieldNodes) {
     if (node.selectionSet) {
@@ -480,6 +482,9 @@ function emitAbstractCompletion(ctx: CodegenContext, c: NormalizedCompletionCont
       pathTypes,
       listDepth,
     );
+    if (!objFnName) {
+      return "";
+    }
     possibleFnMapEntries.push(`${JSON.stringify(concreteType.name)}: ${objFnName}`);
   }
   const possibleMapVar = ctx.nextFnName("ptm");
@@ -582,7 +587,7 @@ function emitListCompletion(ctx: CodegenContext, c: NormalizedCompletionContext)
     onNonNullErr,
     inBatchList,
     directAsync,
-    outProp,
+    assignOut,
     outKeyLit,
     emitWrappedHandler,
     pushWrappedPromiseHandler,
@@ -603,6 +608,9 @@ function emitListCompletion(ctx: CodegenContext, c: NormalizedCompletionContext)
     listDepth,
     infoTplRef,
   );
+  if (!listFnName) {
+    return "";
+  }
   const listIdxPass = listDepth === 0 ? "[]" : "listIdx";
   const slowCall = `${varName} = completeListSlow(${listFnName}, ${varName}, ${isNonNull}, ${parentNameLit}, ${fieldNameLit}, ${fieldNodesRef}, ${pathSpecRef}, ${listIdxArg}, ctx, rootVal, vars, errors, ${isDefaultResolver}, src, ${argsExpr}, ${infoArg}, ${listDepth});`;
 
@@ -625,29 +633,29 @@ function emitListCompletion(ctx: CodegenContext, c: NormalizedCompletionContext)
         `function ${hList}(b, out, v, rej, savedIdx) {`,
         `  if (rej) {`,
         `    const c = recordError(v, ${fieldNodesRef}, ${pathSpecRef}, savedIdx, b.errors, ${isNonNull});`,
-        `    if (c === NON_NULL_ERR) { b.fail(out); } else { ${outProp} = null; }`,
+        `    if (c === NON_NULL_ERR) { b.fail(out); } else { ${assignOut("null")}; }`,
         `    return;`,
         `  }`,
         `  if (Array.isArray(v)) {`,
         `    const before = b.promises.length;`,
         `    const c = ${listFnName}(v, b.ctx, b.rootVal, b.vars, b.errors, ${asyncListIdxPass}, b);`,
         `    if (c === NON_NULL_ERR) {`,
-        isNonNull ? `      b.fail(out);` : `      ${outProp} = null;`,
+        isNonNull ? `      b.fail(out);` : `      ${assignOut("null")};`,
         `    } else if (isPromise(c)) {`,
-        `      b.push(c, out, ${hWrap}, savedIdx);`,
+        `      b.pushBranch(c, out, ${hWrap}, savedIdx);`,
         `    } else {`,
-        `      ${outProp} = c;`,
+        `      ${assignOut("c")};`,
         `      if (b.promises.length > before) b.link(c, out, ${outKeyLit}, ${isNonNull});`,
         `    }`,
         `    return;`,
         `  }`,
         `  const c = completeListSync(${listFnName}, v, ${isNonNull}, ${parentNameLit}, ${fieldNameLit}, ${fieldNodesRef}, ${pathSpecRef}, savedIdx, b.ctx, b.rootVal, b.vars, b.errors);`,
         `  if (isPromise(c)) {`,
-        `    b.push(c, out, ${hWrap}, savedIdx);`,
+        `    b.pushBranch(c, out, ${hWrap}, savedIdx);`,
         `  } else if (c === NON_NULL_ERR) {`,
-        isNonNull ? `    b.fail(out);` : `    ${outProp} = null;`,
+        isNonNull ? `    b.fail(out);` : `    ${assignOut("null")};`,
         `  } else {`,
-        `    ${outProp} = c;`,
+        `    ${assignOut("c")};`,
         `  }`,
         `}`,
       ].join("\n"),
@@ -656,11 +664,11 @@ function emitListCompletion(ctx: CodegenContext, c: NormalizedCompletionContext)
     directAsync.handlers.push(
       [
         `if (${rawFlag}) {`,
-        `  b.push(${varName}, out, ${hList}, savedIdx);`,
+        `  b.pushBranch(${varName}, out, ${hList}, savedIdx);`,
         `} else if (${batchedFlag}) {`,
         `  b.link(${varName}, out, ${outKeyLit}, ${isNonNull});`,
         `} else if (isPromise(${varName})) {`,
-        `  b.push(${varName}, out, ${hWrap}, savedIdx);`,
+        `  b.pushBranch(${varName}, out, ${hWrap}, savedIdx);`,
         `}`,
       ].join("\n"),
     );
@@ -711,7 +719,7 @@ function emitListCompletion(ctx: CodegenContext, c: NormalizedCompletionContext)
     ].join("\n");
   }
 
-  pushWrappedPromiseHandler();
+  pushWrappedPromiseHandler(true);
   const asyncNullableWrap = isNonNull
     ? ""
     : `${varName} = ${varName}.then(r => (r === NON_NULL_ERR ? null : r));\n    `;
@@ -738,21 +746,23 @@ export function emitValueCompletion(ctx: CodegenContext, opts: ValueCompletionOp
   const { outputType } = opts;
   const isNonNull = isNonNullType(outputType);
   const innerType = isNonNull ? outputType.ofType : outputType;
-  const outProp = opts.directAsync ? propAccess("out", opts.directAsync.responseKey) : "";
+  const responseKey = opts.directAsync ? opts.directAsync.responseKey : "";
+  const assignOut = (valExpr: string) => emitPropAssign("out", responseKey, valExpr);
 
   const emitWrappedHandler = (): string => {
     const hName = ctx.nextFnName("hw");
-    ctx.fnBodies.push(emitWrappedBatchHandlerCode(hName, outProp, isNonNull));
+    ctx.fnBodies.push(emitWrappedBatchHandlerCode(hName, responseKey, isNonNull));
     return hName;
   };
 
-  const pushWrappedPromiseHandler = () => {
+  const pushWrappedPromiseHandler = (isBranch = false) => {
     if (!opts.directAsync) {
       return;
     }
     const hName = emitWrappedHandler();
+    const pushMethod = isBranch ? "pushBranch" : "push";
     opts.directAsync.handlers.push(
-      `if (isPromise(${opts.varName})) b.push(${opts.varName}, out, ${hName}, savedIdx);`,
+      `if (isPromise(${opts.varName})) b.${pushMethod}(${opts.varName}, out, ${hName}, savedIdx);`,
     );
   };
 
@@ -764,7 +774,7 @@ export function emitValueCompletion(ctx: CodegenContext, opts: ValueCompletionOp
     fieldNameLit: JSON.stringify(opts.fieldName),
     listIdxArg: opts.listDepth === 0 ? "null" : "listIdx",
     infoArg: opts.infoTplRef ?? "null",
-    outProp,
+    assignOut,
     outKeyLit: opts.directAsync ? JSON.stringify(opts.directAsync.responseKey) : "",
     emitWrappedHandler,
     pushWrappedPromiseHandler,
