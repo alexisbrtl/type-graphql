@@ -17,16 +17,16 @@ export type ContainerGetter<TContext extends object> = (
  * container simply creates a new instance of the given class.
  */
 class DefaultContainer {
-  private instances: Array<{ type: Function; object: any }> = [];
+  private instances = new Map<Function, any>();
 
   get<T>(someClass: SupportedType<T>): T {
-    let instance = this.instances.find(it => it.type === someClass);
-    if (!instance) {
-      instance = { type: someClass, object: new (someClass as any)() };
-      this.instances.push(instance);
+    let instance = this.instances.get(someClass);
+    if (instance === undefined) {
+      instance = new (someClass as any)();
+      this.instances.set(someClass, instance);
     }
 
-    return instance.object;
+    return instance;
   }
 }
 
@@ -36,6 +36,8 @@ export class IOCContainer {
   private containerGetter: ContainerGetter<any> | undefined;
 
   private defaultContainer = new DefaultContainer();
+
+  readonly isDefaultContainer: boolean;
 
   constructor(iocContainerOrContainerGetter?: ContainerType | ContainerGetter<any>) {
     if (
@@ -47,6 +49,11 @@ export class IOCContainer {
     } else if (typeof iocContainerOrContainerGetter === "function") {
       this.containerGetter = iocContainerOrContainerGetter;
     }
+    this.isDefaultContainer = this.container === undefined && this.containerGetter === undefined;
+  }
+
+  getDefaultInstance<T = any>(someClass: SupportedType<T>): T {
+    return this.defaultContainer.get<T>(someClass);
   }
 
   getInstance<T = any>(

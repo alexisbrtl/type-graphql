@@ -2,6 +2,8 @@
 // @ts-ignore 'class-validator' might not be installed by user
 import { type ValidatorOptions } from "class-validator";
 import { type GraphQLScalarType } from "graphql";
+import { type TypeValue } from "@/decorators/types";
+import { type ClassMetadata } from "@/metadata/definitions";
 import { type AuthChecker, type AuthMode } from "@/typings";
 import { type Middleware } from "@/typings/middleware";
 import { type PubSub } from "@/typings/subscriptions";
@@ -62,6 +64,12 @@ export abstract class BuildContext {
 
   static disableInferringDefaultValues: boolean;
 
+  static inputTypesMap: Map<TypeValue, ClassMetadata>;
+
+  static argumentTypesMap: Map<TypeValue, ClassMetadata>;
+
+  static compiledInputConverters: Map<TypeValue, ((value: any) => any) | null>;
+
   /**
    * Set static fields with current building context data
    */
@@ -119,6 +127,9 @@ export abstract class BuildContext {
     this.container = new IOCContainer();
     this.nullableByDefault = false;
     this.disableInferringDefaultValues = false;
+    this.inputTypesMap = new Map();
+    this.argumentTypesMap = new Map();
+    this.compiledInputConverters = new Map();
   }
 }
 

@@ -1,6 +1,6 @@
 import { type GraphQLFieldResolver } from "graphql";
-import { AuthMiddleware } from "@/helpers/auth-middleware";
-import { convertToType } from "@/helpers/types";
+import { AuthMiddleware, IS_TRUSTED_MIDDLEWARE } from "@/helpers/auth-middleware";
+import { compileTargetConverter } from "@/helpers/types";
 import {
   type BaseResolverMetadata,
   type FieldMetadata,
@@ -8,9 +8,46 @@ import {
 } from "@/metadata/definitions";
 import { BuildContext } from "@/schema/build-context";
 import { type ResolverData } from "@/typings";
+import { type MiddlewareFn } from "@/typings/middleware";
 import { type IOCContainer } from "@/utils/container";
 import { isPromiseLike } from "@/utils/isPromiseLike";
-import { applyAuthChecker, applyMiddlewares, getParams } from "./helpers";
+import { applyAuthChecker, compileMiddlewareChain, compileParamsInvoker } from "./helpers";
+
+export const TYPE_GRAPHQL_RESOLVER_META = Symbol("TypeGraphQLResolverMeta");
+
+export const TYPE_GRAPHQL_SIMPLE_RESOLVE_TYPE = Symbol("TypeGraphQLSimpleResolveType");
+
+export interface CompiledResolverMeta {
+  kind: "basic" | "handler" | "internal";
+  fieldName?: string;
+  hasMiddlewares: boolean;
+  needsInfo: boolean;
+  needsArgs: boolean;
+}
+
+function getPropertyDescriptorInChain(
+  proto: any,
+  propertyName: string,
+): PropertyDescriptor | undefined {
+  let current = proto;
+  while (current && current !== Object.prototype) {
+    const desc = Object.getOwnPropertyDescriptor(current, propertyName);
+    if (desc !== undefined) {
+      return desc;
+    }
+    current = Object.getPrototypeOf(current);
+  }
+  return undefined;
+}
+
+function attachMeta(
+  resolver: GraphQLFieldResolver<any, any, any>,
+  meta: CompiledResolverMeta,
+): GraphQLFieldResolver<any, any, any> {
+  // eslint-disable-next-line no-param-reassign
+  (resolver as any)[TYPE_GRAPHQL_RESOLVER_META] = meta;
+  return resolver;
+}
 
 export function createHandlerResolver(
   resolverMetadata: BaseResolverMetadata,
@@ -22,54 +59,205 @@ export function createHandlerResolver(
     authMode,
     globalMiddlewares,
     container,
+    inputTypesMap,
+    argumentTypesMap,
+    compiledInputConverters,
   } = BuildContext;
   const middlewares = globalMiddlewares.concat(resolverMetadata.middlewares!);
   applyAuthChecker(middlewares, authChecker, container, authMode, resolverMetadata.roles);
 
-  return (root, args, context, info) => {
-    const resolverData: ResolverData<any> = { root, args, context, info };
-    const targetInstanceOrPromise: Promise<any> | any = container.getInstance(
-      resolverMetadata.target,
-      resolverData,
-    );
-    if (isPromiseLike(targetInstanceOrPromise)) {
-      return targetInstanceOrPromise.then(targetInstance =>
-        applyMiddlewares(container, resolverData, middlewares, () => {
-          const params: Promise<any[]> | any[] = getParams(
-            resolverMetadata.params!,
-            resolverData,
-            globalValidate,
-            validateFn,
+  const middlewareChain = compileMiddlewareChain(container, middlewares);
+  const invoker = compileParamsInvoker(
+    resolverMetadata.params!,
+    globalValidate,
+    validateFn,
+    inputTypesMap,
+    argumentTypesMap,
+    compiledInputConverters,
+  );
+  const { target, methodName } = resolverMetadata;
+  const { invoke, needsResolverData } = invoker;
+
+  if (container.isDefaultContainer) {
+    let cachedInstance: any;
+    let cachedMethod: Function | undefined;
+
+    if (middlewareChain === undefined) {
+      if (!needsResolverData) {
+        if (invoker.paramCount === 0) {
+          return attachMeta(
+            () => {
+              if (cachedInstance === undefined) {
+                cachedInstance = container.getDefaultInstance(target);
+                cachedMethod = cachedInstance[methodName];
+              }
+              return cachedMethod!.call(cachedInstance);
+            },
+            {
+              kind: "handler",
+              hasMiddlewares: false,
+              needsInfo: false,
+              needsArgs: false,
+            },
           );
-          if (isPromiseLike(params)) {
-            return params.then(resolvedParams =>
-              // eslint-disable-next-line prefer-spread
-              targetInstance[resolverMetadata.methodName].apply(targetInstance, resolvedParams),
-            );
-          }
-          // eslint-disable-next-line prefer-spread
-          return targetInstance[resolverMetadata.methodName].apply(targetInstance, params);
-        }),
-      );
-    }
-    return applyMiddlewares(container, resolverData, middlewares, () => {
-      const params: Promise<any[]> | any[] = getParams(
-        resolverMetadata.params!,
-        resolverData,
-        globalValidate,
-        validateFn,
-      );
-      const targetInstance = targetInstanceOrPromise;
-      if (isPromiseLike(params)) {
-        return params.then(resolvedParams =>
-          // eslint-disable-next-line prefer-spread
-          targetInstance[resolverMetadata.methodName].apply(targetInstance, resolvedParams),
+        }
+
+        if (invoker.syncSingleExtractor !== undefined) {
+          const e0 = invoker.syncSingleExtractor;
+          return attachMeta(
+            (root, args, context, info) => {
+              if (cachedInstance === undefined) {
+                cachedInstance = container.getDefaultInstance(target);
+                cachedMethod = cachedInstance[methodName];
+              }
+              return cachedMethod!.call(cachedInstance, e0(root, args, context, info, undefined));
+            },
+            {
+              kind: "handler",
+              hasMiddlewares: false,
+              needsInfo: invoker.needsInfo,
+              needsArgs: invoker.needsArgs,
+            },
+          );
+        }
+
+        return attachMeta(
+          (root, args, context, info) => {
+            if (cachedInstance === undefined) {
+              cachedInstance = container.getDefaultInstance(target);
+              cachedMethod = cachedInstance[methodName];
+            }
+            return invoke(cachedInstance, cachedMethod!, root, args, context, info, undefined);
+          },
+          {
+            kind: "handler",
+            hasMiddlewares: false,
+            needsInfo: invoker.needsInfo,
+            needsArgs: invoker.needsArgs,
+          },
         );
       }
-      // eslint-disable-next-line prefer-spread
-      return targetInstance[resolverMetadata.methodName].apply(targetInstance, params);
-    });
-  };
+
+      return attachMeta(
+        (root, args, context, info) => {
+          if (cachedInstance === undefined) {
+            cachedInstance = container.getDefaultInstance(target);
+            cachedMethod = cachedInstance[methodName];
+          }
+          const resolverData: ResolverData<any> = { root, args, context, info };
+          return invoke(cachedInstance, cachedMethod!, root, args, context, info, resolverData);
+        },
+        {
+          kind: "handler",
+          hasMiddlewares: false,
+          needsInfo: true,
+          needsArgs: true,
+        },
+      );
+    }
+
+    return attachMeta(
+      (root, args, context, info) => {
+        if (cachedInstance === undefined) {
+          cachedInstance = container.getDefaultInstance(target);
+          cachedMethod = cachedInstance[methodName];
+        }
+        const resolverData: ResolverData<any> = { root, args, context, info };
+        return middlewareChain(resolverData, () =>
+          invoke(cachedInstance, cachedMethod!, root, args, context, info, resolverData),
+        );
+      },
+      {
+        kind: "handler",
+        hasMiddlewares: true,
+        needsInfo: true,
+        needsArgs: true,
+      },
+    );
+  }
+
+  // Custom IOC container path
+  if (middlewareChain === undefined) {
+    return attachMeta(
+      (root, args, context, info) => {
+        const resolverData: ResolverData<any> = { root, args, context, info };
+        const targetInstanceOrPromise: Promise<any> | any = container.getInstance(
+          target,
+          resolverData,
+        );
+        if (isPromiseLike(targetInstanceOrPromise)) {
+          return targetInstanceOrPromise.then(targetInstance =>
+            invoke(
+              targetInstance,
+              targetInstance[methodName],
+              root,
+              args,
+              context,
+              info,
+              resolverData,
+            ),
+          );
+        }
+        return invoke(
+          targetInstanceOrPromise,
+          targetInstanceOrPromise[methodName],
+          root,
+          args,
+          context,
+          info,
+          resolverData,
+        );
+      },
+      {
+        kind: "handler",
+        hasMiddlewares: false,
+        needsInfo: true,
+        needsArgs: true,
+      },
+    );
+  }
+
+  return attachMeta(
+    (root, args, context, info) => {
+      const resolverData: ResolverData<any> = { root, args, context, info };
+      const targetInstanceOrPromise: Promise<any> | any = container.getInstance(
+        target,
+        resolverData,
+      );
+      if (isPromiseLike(targetInstanceOrPromise)) {
+        return targetInstanceOrPromise.then(targetInstance =>
+          middlewareChain(resolverData, () =>
+            invoke(
+              targetInstance,
+              targetInstance[methodName],
+              root,
+              args,
+              context,
+              info,
+              resolverData,
+            ),
+          ),
+        );
+      }
+      return middlewareChain(resolverData, () =>
+        invoke(
+          targetInstanceOrPromise,
+          targetInstanceOrPromise[methodName],
+          root,
+          args,
+          context,
+          info,
+          resolverData,
+        ),
+      );
+    },
+    {
+      kind: "handler",
+      hasMiddlewares: true,
+      needsInfo: true,
+      needsArgs: true,
+    },
+  );
 }
 
 export function createAdvancedFieldResolver(
@@ -87,34 +275,128 @@ export function createAdvancedFieldResolver(
     authMode,
     globalMiddlewares,
     container,
+    inputTypesMap,
+    argumentTypesMap,
+    compiledInputConverters,
   } = BuildContext;
   const middlewares = globalMiddlewares.concat(fieldResolverMetadata.middlewares!);
   applyAuthChecker(middlewares, authChecker, container, authMode, fieldResolverMetadata.roles);
 
-  return (root, args, context, info) => {
-    const resolverData: ResolverData<any> = { root, args, context, info };
-    const targetInstance: any = convertToType(targetType, root);
-    return applyMiddlewares(container, resolverData, middlewares, () => {
-      const handlerOrGetterValue = targetInstance[fieldResolverMetadata.methodName];
-      if (typeof handlerOrGetterValue !== "function") {
-        // getter
-        return handlerOrGetterValue;
-      }
-      // method
-      const params: Promise<any[]> | any[] = getParams(
-        fieldResolverMetadata.params!,
-        resolverData,
-        globalValidate,
-        validateFn,
+  const middlewareChain = compileMiddlewareChain(container, middlewares);
+  const { methodName } = fieldResolverMetadata;
+  const descriptor = getPropertyDescriptorInChain(targetType.prototype, methodName);
+  const isGetter = descriptor !== undefined && typeof descriptor.get === "function";
+  const convertRoot = compileTargetConverter(targetType);
+
+  if (isGetter) {
+    if (middlewareChain === undefined) {
+      return attachMeta(root => convertRoot(root)[methodName], {
+        kind: "internal",
+        hasMiddlewares: false,
+        needsInfo: false,
+        needsArgs: false,
+      });
+    }
+
+    return attachMeta(
+      (root, args, context, info) => {
+        const resolverData: ResolverData<any> = { root, args, context, info };
+        const targetInstance: any = convertRoot(root);
+        return middlewareChain(resolverData, () => targetInstance[methodName]);
+      },
+      {
+        kind: "internal",
+        hasMiddlewares: true,
+        needsInfo: true,
+        needsArgs: true,
+      },
+    );
+  }
+
+  const invoker = compileParamsInvoker(
+    fieldResolverMetadata.params!,
+    globalValidate,
+    validateFn,
+    inputTypesMap,
+    argumentTypesMap,
+    compiledInputConverters,
+  );
+  const { invoke, needsResolverData } = invoker;
+
+  if (middlewareChain === undefined) {
+    if (!needsResolverData) {
+      return attachMeta(
+        (root, args, context, info) => {
+          const targetInstance: any = convertRoot(root);
+          const handlerOrGetterValue = targetInstance[methodName];
+          if (typeof handlerOrGetterValue !== "function") {
+            return handlerOrGetterValue;
+          }
+          return invoke(targetInstance, handlerOrGetterValue, root, args, context, info, undefined);
+        },
+        {
+          kind: "internal",
+          hasMiddlewares: false,
+          needsInfo: invoker.needsInfo,
+          needsArgs: invoker.needsArgs,
+        },
       );
-      if (isPromiseLike(params)) {
-        return params.then(resolvedParams =>
-          handlerOrGetterValue.apply(targetInstance, resolvedParams),
+    }
+
+    return attachMeta(
+      (root, args, context, info) => {
+        const resolverData: ResolverData<any> = { root, args, context, info };
+        const targetInstance: any = convertRoot(root);
+        const handlerOrGetterValue = targetInstance[methodName];
+        if (typeof handlerOrGetterValue !== "function") {
+          return handlerOrGetterValue;
+        }
+        return invoke(
+          targetInstance,
+          handlerOrGetterValue,
+          root,
+          args,
+          context,
+          info,
+          resolverData,
         );
-      }
-      return handlerOrGetterValue.apply(targetInstance, params);
-    });
-  };
+      },
+      {
+        kind: "internal",
+        hasMiddlewares: false,
+        needsInfo: true,
+        needsArgs: true,
+      },
+    );
+  }
+
+  return attachMeta(
+    (root, args, context, info) => {
+      const resolverData: ResolverData<any> = { root, args, context, info };
+      const targetInstance: any = convertRoot(root);
+      return middlewareChain(resolverData, () => {
+        const handlerOrGetterValue = targetInstance[methodName];
+        if (typeof handlerOrGetterValue !== "function") {
+          return handlerOrGetterValue;
+        }
+        return invoke(
+          targetInstance,
+          handlerOrGetterValue,
+          root,
+          args,
+          context,
+          info,
+          resolverData,
+        );
+      });
+    },
+    {
+      kind: "internal",
+      hasMiddlewares: true,
+      needsInfo: true,
+      needsArgs: true,
+    },
+  );
 }
 
 export function createBasicFieldResolver(
@@ -124,10 +406,87 @@ export function createBasicFieldResolver(
   const middlewares = globalMiddlewares.concat(fieldMetadata.middlewares!);
   applyAuthChecker(middlewares, authChecker, container, authMode, fieldMetadata.roles);
 
-  return (root, args, context, info) => {
-    const resolverData: ResolverData<any> = { root, args, context, info };
-    return applyMiddlewares(container, resolverData, middlewares, () => root[fieldMetadata.name]);
-  };
+  const fieldName = fieldMetadata.name;
+
+  if (middlewares.length === 0) {
+    return attachMeta(root => root[fieldName], {
+      kind: "basic",
+      fieldName,
+      hasMiddlewares: false,
+      needsInfo: false,
+      needsArgs: false,
+    });
+  }
+
+  // Fast specialized paths for single middleware on basic fields (very common: single global middleware or @Authorized)
+  if (middlewares.length === 1) {
+    const mw0 = middlewares[0];
+    if ((mw0 as any)[IS_TRUSTED_MIDDLEWARE]) {
+      const trustedFn = mw0 as MiddlewareFn<any>;
+      return attachMeta(
+        (root, args, context, info) =>
+          trustedFn({ root, args, context, info }, () => root[fieldName]),
+        {
+          kind: "basic",
+          fieldName,
+          hasMiddlewares: true,
+          needsInfo: true,
+          needsArgs: true,
+        },
+      );
+    }
+    if (mw0.prototype === undefined) {
+      const fn0 = mw0 as MiddlewareFn<any>;
+      return attachMeta(
+        (root, args, context, info) => {
+          const resolverData: ResolverData<any> = { root, args, context, info };
+          let nextCalled = false;
+          let nextResult: any;
+          const result = fn0(resolverData, () => {
+            if (nextCalled) {
+              throw new Error("next() called multiple times");
+            }
+            nextCalled = true;
+            const val = root[fieldName];
+            if (isPromiseLike(val)) {
+              return val.then(v => {
+                nextResult = v;
+                return v;
+              });
+            }
+            nextResult = val;
+            return val;
+          });
+          if (isPromiseLike(result)) {
+            return result.then(val => (val !== undefined ? val : nextResult));
+          }
+          return result !== undefined ? result : nextResult;
+        },
+        {
+          kind: "basic",
+          fieldName,
+          hasMiddlewares: true,
+          needsInfo: true,
+          needsArgs: true,
+        },
+      );
+    }
+  }
+
+  const middlewareChain = compileMiddlewareChain(container, middlewares)!;
+  return attachMeta(
+    (root, args, context, info) => {
+      const resolverData: ResolverData<any> = { root, args, context, info };
+      return middlewareChain(resolverData, () => root[fieldName]);
+    },
+    {
+      kind: "basic",
+      fieldName,
+      hasMiddlewares: true,
+      needsInfo: true,
+      needsArgs: true,
+    },
+  );
 }
 
 export function wrapResolverWithAuthChecker(
@@ -140,13 +499,9 @@ export function wrapResolverWithAuthChecker(
     return resolver;
   }
 
+  const authMiddleware = AuthMiddleware(authChecker, container, authMode, roles);
   return (root, args, context, info) => {
     const resolverData: ResolverData<any> = { root, args, context, info };
-    return AuthMiddleware(
-      authChecker,
-      container,
-      authMode,
-      roles,
-    )(resolverData, async () => resolver(root, args, context, info));
+    return authMiddleware(resolverData, () => resolver(root, args, context, info) as any);
   };
 }
